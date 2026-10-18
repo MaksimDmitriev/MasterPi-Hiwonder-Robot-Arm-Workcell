@@ -134,6 +134,27 @@ limit an outward step sends nothing and returns `status: "unchanged"` with zero
 delta. Requests execute serially. Avoid running another app that controls the
 same channels or reads the same serial connection at the same time.
 
+## POST /joints/{joint}/angle
+
+Set a single joint to an absolute angle (decimal values from −90° to +90°):
+
+```sh
+curl --max-time 10 -X POST http://ROBOT_IP:8000/joints/J6/angle \
+  -H 'Content-Type: application/json' \
+  -d '{"angle_degrees":12.5}'
+```
+
+The server reads the current pulse, converts the requested angle to the nearest
+integer PWM pulse using `round(1500 + angle_degrees * 2000 / 180)`, and moves only
+that joint over 1.5 seconds. If the pulse already matches, no movement is sent.
+Values outside −90…90, non-finite values, booleans, strings, and extra fields
+return HTTP 400 without accessing the controller. J2 returns HTTP 404.
+The response includes `status`, `joint`, `requested_angle_degrees`,
+`previous_pulse`, and `target` (the same pulse/angle structure as step responses).
+PWM rounding means the target can differ slightly from the requested decimal.
+Query `/state` for controller readback; the target is not measured arrival.
+The same serialization and timeout rules as step commands apply.
+
 ## Errors and timeouts
 
 Errors return JSON with an `error` string:

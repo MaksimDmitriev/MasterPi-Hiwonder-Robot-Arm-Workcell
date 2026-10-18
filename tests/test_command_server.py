@@ -146,6 +146,40 @@ class CommandServerTests(unittest.TestCase):
         self.board.pwm_servo_read_position.side_effect = lambda servo_id: [self.positions[servo_id]]
         self.assertEqual(self.request(path="/state", method="GET")[1]["joints"]["J6"]["pulse"], 1480)
 
+    def test_set_angle_decimal_and_limits_for_each_joint(self):
+        for joint, servo_id in JOINTS.items():
+            for angle, pulse in ((-90, 500), (90, 2500), (0, 1500), (12.5, 1639), (-12.5, 1361)):
+                with self.subTest(joint=joint, angle=angle):
+                    self.positions[servo_id] = 1400
+                    status, payload = self.request(json.dumps({"angle_degrees": angle}),
+                                                   "/joints/" + joint + "/angle")
+                    self.assertEqual(status, 200)
+                    self.assertEqual(payload["requested_angle_degrees"], angle)
+                    self.assertEqual(payload["target"]["pulse"], pulse)
+                    self.board.pwm_servo_set_position.assert_called_with(1.5, [[servo_id, pulse]])
+
+    def test_invalid_absolute_angles_never_access_controller(self):
+        for body in ('null', '[]', '{}', '{"angle_degrees":90.01}',
+                     '{"angle_degrees":-90.01}', '{"angle_degrees":true}',
+                     '{"angle_degrees":"12.5"}', '{"angle_degrees":NaN}',
+                     '{"angle_degrees":Infinity}', '{"angle_degrees":0,"extra":1}'):
+            self.assertEqual(self.request(body, "/joints/J6/angle")[0], 400)
+        self.assertEqual(self.request('{"angle_degrees":0}', "/joints/J2/angle")[0], 404)
+        self.board.pwm_servo_read_position.assert_not_called()
+        self.board.pwm_servo_set_position.assert_not_called()
+
+    def test_identical_absolute_target_does_not_repeat_movement(self):
+        self.positions[6] = 1500
+        status, payload = self.request('{"angle_degrees":0}', "/joints/J6/angle")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["status"], "unchanged")
+        self.board.pwm_servo_set_position.assert_not_called()
+
+    def test_absolute_angle_requires_valid_readback(self):
+        self.board.pwm_servo_read_position.side_effect = lambda servo_id: None
+        self.assertEqual(self.request('{"angle_degrees":0}', "/joints/J6/angle")[0], 503)
+        self.board.pwm_servo_set_position.assert_not_called()
+
 
 class ControllerTimeoutTests(unittest.TestCase):
     def test_delayed_read_cannot_trigger_late_movement_or_overlap(self):

@@ -3,6 +3,7 @@
 import argparse
 import json
 import logging
+import math
 import sys
 import threading
 import time
@@ -111,6 +112,24 @@ class RobotController:
             "target": joint_state(joint, target),
         }
 
+    def set_angle(self, joint, angle):
+        previous = self.read_pulse(joint)
+        target = round(1500 + angle * 2000 / 180)
+        if target != previous:
+            self.check_deadline()
+            self.board.pwm_servo_set_position(
+                MOVE_DURATION_SECONDS, [[JOINTS[joint], target]],
+            )
+            time.sleep(MOVE_DURATION_SECONDS)
+        return {
+            "status": "sent" if target != previous else "unchanged",
+            "joint": joint,
+            "requested_angle_degrees": angle,
+            "previous_pulse": previous,
+            "target": joint_state(joint, target),
+        }
+
+
 def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS):
     controller = RobotController(board, controller_timeout)
 
@@ -163,17 +182,29 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS):
             parts = self.path.split("/")
             is_step = (len(parts) == 4 and parts[1] == "joints"
                        and parts[2] in JOINTS and parts[3] == "step")
-            if not is_step:
+            is_angle = (len(parts) == 4 and parts[1] == "joints"
+                        and parts[2] in JOINTS and parts[3] == "angle")
+            if not (is_step or is_angle):
                 self.respond(404, {"error": "Unknown endpoint or joint"})
                 return
             try:
                 payload = self.read_body()
-                if payload not in ({"direction": "increase"}, {"direction": "decrease"}):
+                if is_step and payload not in ({"direction": "increase"}, {"direction": "decrease"}):
                     raise APIError(400, 'Expected {"direction":"increase"} or {"direction":"decrease"}')
+                if is_angle:
+                    if not isinstance(payload, dict) or set(payload) != {"angle_degrees"}:
+                        raise APIError(400, 'Expected {"angle_degrees": number}')
+                    angle = payload["angle_degrees"]
+                    if (type(angle) not in (int, float) or not -90 <= angle <= 90
+                            or not math.isfinite(angle)):
+                        raise APIError(400, "angle_degrees must be a finite number from -90 to 90")
             except APIError as exc:
                 self.respond(exc.status, {"error": str(exc)})
                 return
-            self.run_operation(lambda: controller.step(parts[2], payload["direction"]), may_move=True)
+            if is_angle:
+                self.run_operation(lambda: controller.set_angle(parts[2], angle), may_move=True)
+            else:
+                self.run_operation(lambda: controller.step(parts[2], payload["direction"]), may_move=True)
 
     return CommandHandler
 
