@@ -1,69 +1,179 @@
-"""Receive HTTP commands on the robot and execute them one at a time."""
+"""Read controller PWM state and execute HTTP robot commands serially."""
 
 import argparse
 import json
 import logging
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 
-BASE_SERVO_ID = 6
-BASE_PULSE = 1000
 MOVE_DURATION_SECONDS = 1.5
+STEP_PULSE = 50
+MIN_PULSE = 500
+MAX_PULSE = 2500
+CONTROLLER_TIMEOUT_SECONDS = 5.0
+JOINTS = {"J1": 1, "J3": 3, "J4": 4, "J5": 5, "J6": 6}
 
 
-def make_handler(board):
+class APIError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+def joint_state(joint, pulse):
+    return {
+        "servo_id": JOINTS[joint],
+        "role": "gripper" if joint == "J1" else "base" if joint == "J6" else "joint",
+        "pulse": pulse,
+        "angle_degrees": round((pulse - 1500) * 180 / 2000, 2),
+    }
+
+
+class RobotController:
+    def __init__(self, board, timeout=CONTROLLER_TIMEOUT_SECONDS):
+        self.board = board
+        self.timeout = timeout
+        self.lock = threading.Lock()
+        self.deadline = 0
+
+    def execute(self, operation, may_move=False):
+        # A stalled SDK call retains this lock. Never queue a movement that could
+        # execute later after its HTTP request has already failed.
+        if not self.lock.acquire(blocking=False):
+            raise APIError(503, "Controller is busy with a previous request")
+        self.deadline = time.monotonic() + self.timeout
+        done = threading.Event()
+        result = {}
+
+        def work():
+            try:
+                result["value"] = operation()
+            except Exception as exc:
+                result["error"] = exc
+            finally:
+                self.lock.release()
+                done.set()
+
+        threading.Thread(target=work, daemon=True).start()
+        if not done.wait(self.timeout):
+            message = "Controller request timed out"
+            if may_move:
+                message += "; movement may have been sent. Read state before retrying"
+            raise APIError(503, message)
+        if "error" in result:
+            raise result["error"]
+        return result["value"]
+
+    def check_deadline(self):
+        if time.monotonic() >= self.deadline:
+            raise APIError(503, "Controller request timed out")
+
+    def read_pulse(self, joint):
+        self.check_deadline()
+        try:
+            value = self.board.pwm_servo_read_position(JOINTS[joint])
+        except Exception as exc:
+            raise APIError(503, "Could not read controller position for " + joint) from exc
+        # SDK versions may return a scalar or a one-element list/tuple.
+        if isinstance(value, (list, tuple)) and len(value) == 1:
+            value = value[0]
+        if type(value) is not int or not MIN_PULSE <= value <= MAX_PULSE:
+            raise APIError(503, "No valid controller position for " + joint)
+        return value
+
+    def state(self):
+        return {
+            "source": "controller_pwm",
+            "angle_reference": "1500 PWM = 0 degrees; 500..2500 PWM = -90..90 degrees",
+            "joints": {joint: joint_state(joint, self.read_pulse(joint)) for joint in JOINTS},
+        }
+
+    def step(self, joint, direction):
+        previous = self.read_pulse(joint)
+        change = STEP_PULSE if direction == "increase" else -STEP_PULSE
+        target = max(MIN_PULSE, min(MAX_PULSE, previous + change))
+        if target != previous:
+            self.check_deadline()
+            self.board.pwm_servo_set_position(
+                MOVE_DURATION_SECONDS, [[JOINTS[joint], target]],
+            )
+            time.sleep(MOVE_DURATION_SECONDS)
+        return {
+            "status": "sent" if target != previous else "unchanged",
+            "joint": joint,
+            "direction": direction,
+            "previous_pulse": previous,
+            "applied_delta_pulse": target - previous,
+            "limited": target != previous + change,
+            "target": joint_state(joint, target),
+        }
+
+def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS):
+    controller = RobotController(board, controller_timeout)
+
     class CommandHandler(BaseHTTPRequestHandler):
-        # Bound the time a client can hold this single-command server idle.
         timeout = 5
 
         def respond(self, status, payload):
             body = json.dumps(payload).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
-        def do_POST(self):
-            if self.path != "/command":
-                self.respond(404, {"error": "Use POST /command"})
-                return
-
+        def read_body(self):
             try:
                 if self.headers.get("Transfer-Encoding") is not None:
                     raise ValueError("Transfer-Encoding is not supported")
                 length = int(self.headers.get("Content-Length", "0"))
                 if not 0 < length <= 4096:
                     raise ValueError("Request body must be between 1 and 4096 bytes")
-                payload = json.loads(self.rfile.read(length))
+                return json.loads(self.rfile.read(length))
             except (ValueError, UnicodeDecodeError) as exc:
-                self.respond(400, {"error": str(exc)})
-                return
-            except OSError:
-                self.respond(408, {"error": "Could not read request body in time"})
-                return
+                raise APIError(400, str(exc)) from exc
+            except OSError as exc:
+                raise APIError(408, "Could not read request body in time") from exc
 
-            if payload != {"command": "set_base"}:
-                self.respond(400, {"error": 'Expected {"command": "set_base"}'})
-                return
-
+        def run_operation(self, operation, may_move=False):
             try:
-                board.pwm_servo_set_position(
-                    MOVE_DURATION_SECONDS,
-                    [[BASE_SERVO_ID, BASE_PULSE]],
-                )
-                time.sleep(MOVE_DURATION_SECONDS)
+                payload = controller.execute(operation, may_move=may_move)
+            except APIError as exc:
+                self.respond(exc.status, {"error": str(exc)})
             except Exception:
-                logging.exception("Base servo command failed")
-                self.respond(500, {"error": "Robot command failed"})
-                return
+                logging.exception("Robot request failed")
+                message = "Robot request failed"
+                if may_move:
+                    message += "; movement may have been sent. Read state before retrying"
+                self.respond(500, {"error": message})
+            else:
+                self.respond(200, payload)
 
-            # This acknowledges the SDK call and elapsed move time, not feedback
-            # from a position sensor.
-            self.respond(200, {"status": "sent", "servo_id": BASE_SERVO_ID,
-                               "pulse": BASE_PULSE})
+        def do_GET(self):
+            if self.path != "/state":
+                self.respond(404, {"error": "Use GET /state"})
+                return
+            self.run_operation(controller.state)
+
+        def do_POST(self):
+            parts = self.path.split("/")
+            is_step = (len(parts) == 4 and parts[1] == "joints"
+                       and parts[2] in JOINTS and parts[3] == "step")
+            if not is_step:
+                self.respond(404, {"error": "Unknown endpoint or joint"})
+                return
+            try:
+                payload = self.read_body()
+                if payload not in ({"direction": "increase"}, {"direction": "decrease"}):
+                    raise APIError(400, 'Expected {"direction":"increase"} or {"direction":"decrease"}')
+            except APIError as exc:
+                self.respond(exc.status, {"error": str(exc)})
+                return
+            self.run_operation(lambda: controller.step(parts[2], payload["direction"]), may_move=True)
 
     return CommandHandler
 
@@ -77,8 +187,12 @@ def main():
     sys.path.insert(0, "/home/pi/MasterPi/masterpi_sdk/common_sdk")
     from common.ros_robot_controller_sdk import Board
 
-    # HTTPServer processes commands serially so arm movements cannot overlap.
-    with HTTPServer((args.host, args.port), make_handler(Board())) as server:
+    board = Board()
+    if not callable(getattr(board, "pwm_servo_read_position", None)):
+        parser.error("Installed Board SDK does not support pwm_servo_read_position")
+    board.enable_reception()
+    # HTTP requests and all SDK reads/movements execute serially.
+    with HTTPServer((args.host, args.port), make_handler(board)) as server:
         print("Listening on http://{}:{} (Ctrl+C to stop)".format(
             *server.server_address), flush=True)
         try:
