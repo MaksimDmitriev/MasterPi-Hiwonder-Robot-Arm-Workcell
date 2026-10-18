@@ -12,6 +12,9 @@ rsync -av --delete \
   -e "ssh -i $HOME/.ssh/sortibot_ed25519" \
   --exclude "__pycache__" \
   --exclude ".venv" \
+  --exclude ".git" \
+  --exclude "tests" \
+  --exclude ".gitignore" \
   . \
   pi@192.168.149.1:~/masterPi-Hiwonder-Robot-Arm-Workcell
 ```

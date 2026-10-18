@@ -3,15 +3,21 @@ import json
 import threading
 import unittest
 from http.server import HTTPServer
-from unittest.mock import Mock
+from unittest.mock import Mock, call, patch
 
 from command_server import make_handler
 
 
 class CommandServerTests(unittest.TestCase):
     def setUp(self):
-        self.arm = Mock()
-        self.server = HTTPServer(("127.0.0.1", 0), make_handler(self.arm))
+        self.board = Mock()
+        sleep_patch = patch("command_server.time.sleep")
+        self.sleep = sleep_patch.start()
+        self.addCleanup(sleep_patch.stop)
+        self.actions = Mock()
+        self.actions.attach_mock(self.board.pwm_servo_set_position, "move")
+        self.actions.attach_mock(self.sleep, "sleep")
+        self.server = HTTPServer(("127.0.0.1", 0), make_handler(self.board))
         self.thread = threading.Thread(target=self.server.serve_forever)
         self.thread.start()
 
@@ -32,15 +38,16 @@ class CommandServerTests(unittest.TestCase):
             connection.close()
 
     def test_startup_does_not_move_arm(self):
-        self.arm.set_servo_pulses.assert_not_called()
+        self.board.pwm_servo_set_position.assert_not_called()
+        self.sleep.assert_not_called()
 
     def test_command_moves_only_base(self):
         status, payload = self.request('{"command":"set_base"}')
         self.assertEqual(status, 200)
         self.assertEqual(payload, {"status": "sent", "servo_id": 6,
                                    "pulse": 1000})
-        self.arm.set_servo_pulses.assert_called_once_with(
-            [(6, 1000)], duration_seconds=1.5)
+        self.assertEqual(self.actions.mock_calls,
+                         [call.move(1.5, [[6, 1000]]), call.sleep(1.5)])
 
     def test_invalid_requests_do_not_move_arm(self):
         for body in ('bad json', 'null', '[]', '{}',
@@ -50,13 +57,15 @@ class CommandServerTests(unittest.TestCase):
                 self.assertEqual(self.request(body)[0], 400)
         self.assertEqual(self.request('{"command":"set_base"}', "/wrong")[0],
                          404)
-        self.arm.set_servo_pulses.assert_not_called()
+        self.board.pwm_servo_set_position.assert_not_called()
+        self.sleep.assert_not_called()
 
     def test_sdk_failure_returns_error_and_server_stays_available(self):
-        self.arm.set_servo_pulses.side_effect = RuntimeError("SDK unavailable")
+        self.board.pwm_servo_set_position.side_effect = RuntimeError("SDK unavailable")
         with self.assertLogs(level="ERROR"):
             self.assertEqual(self.request('{"command":"set_base"}')[0], 500)
-        self.arm.set_servo_pulses.side_effect = None
+        self.sleep.assert_not_called()
+        self.board.pwm_servo_set_position.side_effect = None
         self.assertEqual(self.request('{"command":"set_base"}')[0], 200)
 
 

@@ -3,9 +3,9 @@
 import argparse
 import json
 import logging
+import sys
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
-
-from set_home import Arm
 
 
 BASE_SERVO_ID = 6
@@ -13,7 +13,7 @@ BASE_PULSE = 1000
 MOVE_DURATION_SECONDS = 1.5
 
 
-def make_handler(arm):
+def make_handler(board):
     class CommandHandler(BaseHTTPRequestHandler):
         # Bound the time a client can hold this single-command server idle.
         timeout = 5
@@ -50,10 +50,11 @@ def make_handler(arm):
                 return
 
             try:
-                arm.set_servo_pulses(
-                    [(BASE_SERVO_ID, BASE_PULSE)],
-                    duration_seconds=MOVE_DURATION_SECONDS,
+                board.pwm_servo_set_position(
+                    MOVE_DURATION_SECONDS,
+                    [[BASE_SERVO_ID, BASE_PULSE]],
                 )
+                time.sleep(MOVE_DURATION_SECONDS)
             except Exception:
                 logging.exception("Base servo command failed")
                 self.respond(500, {"error": "Robot command failed"})
@@ -73,8 +74,11 @@ def main():
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
 
+    sys.path.insert(0, "/home/pi/MasterPi/masterpi_sdk/common_sdk")
+    from common.ros_robot_controller_sdk import Board
+
     # HTTPServer processes commands serially so arm movements cannot overlap.
-    with HTTPServer((args.host, args.port), make_handler(Arm())) as server:
+    with HTTPServer((args.host, args.port), make_handler(Board())) as server:
         print("Listening on http://{}:{} (Ctrl+C to stop)".format(
             *server.server_address), flush=True)
         try:
