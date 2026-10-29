@@ -9,8 +9,11 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+from robot_kinematics import ArmCoordinate, UnreachableCoordinateError
 
-MOVE_DURATION_SECONDS = 1.5
+
+MOVE_DURATION_SECONDS = 3.0
+MOVE_DURATION_MS = int(MOVE_DURATION_SECONDS * 1000)
 STEP_PULSE = 50
 MIN_PULSE = 500
 MAX_PULSE = 2500
@@ -24,6 +27,14 @@ class APIError(Exception):
         self.status = status
 
 
+def create_kinematics(board):
+    # Load lazily: starting the server and reading state must never move the arm.
+    sys.path.insert(0, "/home/pi/MasterPi/masterpi_sdk/kinematics_sdk")
+    from robot_kinematics import MasterPiKinematics
+
+    return MasterPiKinematics(board)
+
+
 def joint_state(joint, pulse):
     return {
         "servo_id": JOINTS[joint],
@@ -34,11 +45,13 @@ def joint_state(joint, pulse):
 
 
 class RobotController:
-    def __init__(self, board, timeout=CONTROLLER_TIMEOUT_SECONDS):
+    def __init__(self, board, timeout=CONTROLLER_TIMEOUT_SECONDS, kinematics_factory=None):
         self.board = board
         self.timeout = timeout
         self.lock = threading.Lock()
         self.deadline = 0
+        self.kinematics_factory = kinematics_factory or create_kinematics
+        self.kinematics = None
 
     def execute(self, operation, may_move=False):
         # A stalled SDK call retains this lock. Never queue a movement that could
@@ -129,9 +142,44 @@ class RobotController:
             "target": joint_state(joint, target),
         }
 
+    def get_kinematics(self):
+        if self.kinematics is None:
+            try:
+                self.kinematics = self.kinematics_factory(self.board)
+            except Exception as exc:
+                raise APIError(503, "Could not load MasterPi inverse kinematics") from exc
+        self.check_deadline()
+        return self.kinematics
 
-def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS):
-    controller = RobotController(board, controller_timeout)
+    def read_end_effector_position(self):
+        kinematics = self.get_kinematics()
+        pulses = {servo_id: self.read_pulse(joint) for joint, servo_id in JOINTS.items()
+                  if servo_id != 1}
+        self.check_deadline()
+        try:
+            position = kinematics.read_position(pulses)
+        except Exception as exc:
+            raise APIError(503, "Could not calculate end effector position from controller PWM") from exc
+        return {**position, "source": "controller_pwm_fk", "units": "cm"}
+
+    def set_end_effector_position(self, coordinate):
+        kinematics = self.get_kinematics()
+        try:
+            kinematics.move_to(
+                ArmCoordinate(coordinate["x"], coordinate["y"], coordinate["z"]),
+                move_time_ms=MOVE_DURATION_MS,
+            )
+        except UnreachableCoordinateError as exc:
+            raise APIError(422, "End effector coordinate is unreachable") from exc
+        return {
+            "status": "sent",
+            "target": coordinate,
+            "duration_seconds": MOVE_DURATION_SECONDS,
+        }
+
+
+def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematics_factory=None):
+    controller = RobotController(board, controller_timeout, kinematics_factory)
 
     class CommandHandler(BaseHTTPRequestHandler):
         timeout = 5
@@ -173,10 +221,12 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS):
                 self.respond(200, payload)
 
         def do_GET(self):
-            if self.path != "/state":
-                self.respond(404, {"error": "Use GET /state"})
-                return
-            self.run_operation(controller.state)
+            if self.path == "/state":
+                self.run_operation(controller.state)
+            elif self.path == "/end-effector/position":
+                self.run_operation(controller.read_end_effector_position)
+            else:
+                self.respond(404, {"error": "Use GET /state or GET /end-effector/position"})
 
         def do_POST(self):
             parts = self.path.split("/")
@@ -184,7 +234,8 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS):
                        and parts[2] in JOINTS and parts[3] == "step")
             is_angle = (len(parts) == 4 and parts[1] == "joints"
                         and parts[2] in JOINTS and parts[3] == "angle")
-            if not (is_step or is_angle):
+            is_position = self.path == "/end-effector/position"
+            if not (is_step or is_angle or is_position):
                 self.respond(404, {"error": "Unknown endpoint or joint"})
                 return
             try:
@@ -198,10 +249,23 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS):
                     if (type(angle) not in (int, float) or not -90 <= angle <= 90
                             or not math.isfinite(angle)):
                         raise APIError(400, "angle_degrees must be a finite number from -90 to 90")
+                if is_position:
+                    if not isinstance(payload, dict) or set(payload) != {"x", "y", "z"}:
+                        raise APIError(400, 'Expected {"x": number, "y": number, "z": number}')
+                    for axis in ("x", "y", "z"):
+                        value = payload[axis]
+                        try:
+                            valid = type(value) in (int, float) and math.isfinite(value)
+                        except OverflowError:
+                            valid = False
+                        if not valid:
+                            raise APIError(400, axis + " must be a finite number")
             except APIError as exc:
                 self.respond(exc.status, {"error": str(exc)})
                 return
-            if is_angle:
+            if is_position:
+                self.run_operation(lambda: controller.set_end_effector_position(payload), may_move=True)
+            elif is_angle:
                 self.run_operation(lambda: controller.set_angle(parts[2], angle), may_move=True)
             else:
                 self.run_operation(lambda: controller.step(parts[2], payload["direction"]), may_move=True)

@@ -109,7 +109,7 @@ curl --max-time 10 -X POST http://ROBOT_IP:8000/joints/J1/step \
 
 Use any identifier in the table. Each request reads that channel's current
 controller pulse, adds or subtracts **50 PWM units** (4.5° on this scale), clamps
-to 500–2500, and sends only that channel with a 1.5-second duration. Increase and
+to 500–2500, and sends only that channel with a 3-second duration. Increase and
 decrease refer to pulse direction; physical rotation depends on servo mounting.
 No client-supplied step size is accepted.
 
@@ -146,7 +146,7 @@ curl --max-time 10 -X POST http://ROBOT_IP:8000/joints/J6/angle \
 
 The server reads the current pulse, converts the requested angle to the nearest
 integer PWM pulse using `round(1500 + angle_degrees * 2000 / 180)`, and moves only
-that joint over 1.5 seconds. If the pulse already matches, no movement is sent.
+that joint over 3 seconds. If the pulse already matches, no movement is sent.
 Values outside −90…90, non-finite values, booleans, strings, and extra fields
 return HTTP 400 without accessing the controller. J2 returns HTTP 404.
 The response includes `status`, `joint`, `requested_angle_degrees`,
@@ -183,3 +183,69 @@ python3 -m unittest discover -s tests -v
 Live readback still needs verification on the robot with its installed SDK and
 firmware. The implementation accepts an integer or a one-element list/tuple from
 `pwm_servo_read_position`, and rejects unavailable or out-of-range readings.
+
+## Set end-effector position
+
+```sh
+curl -X POST http://192.168.149.1:8000/end-effector/position \
+  -H 'Content-Type: application/json' \
+  -d '{"x":-5.5,"y":0,"z":18.25}'
+```
+
+All three fields are required and must be finite JSON numbers. Positive, negative,
+and zero values are accepted. The
+[Hiwonder API documentation](https://docs.hiwonder.com/projects/MasterPi/en/latest/docs/7.basic_course_kinematics.html)
+does not specify independent bounds for these coordinates; the SDK determines
+reachability. A target with no IK solution returns HTTP 422 and an `error` message.
+Invalid payloads return 400, and an unavailable IK SDK returns 503.
+
+The server lazily loads `kinematics.arm_move_ik.ArmIK` from
+`/home/pi/MasterPi/masterpi_sdk/kinematics_sdk` and binds it to the same Board
+instance used for PWM commands and state reads. Deploy `robot_kinematics.py` beside `command_server.py` and install the MasterPi
+kinematics SDK on the robot. Starting the server does not issue an IK movement.
+
+The command calls `MasterPiKinematics.move_to(ArmCoordinate(x, y, z), move_time_ms=3000)`.
+This matches the dashboard's `KinematicsArm.move_to`: it delegates to
+`setPitchRangeMoving((x, y, z), -90, -90, 0, 3000)` and waits for the SDK-reported
+movement duration. Coordinates are in centimetres; pitch defaults to -90 degrees
+with a search range of -90 to 0 degrees. `MOVE_DURATION_SECONDS = 3.0` is shared by IK movements, direct
+`pwm_servo_set_position` commands, and `set_home.py`. `MOVE_DURATION_MS` converts
+that constant for IK. Commands retain the controller lock while waiting for the
+movement duration, then return an acknowledgment:
+
+```json
+{"status":"sent","target":{"x":-5.5,"y":0,"z":18.25},"duration_seconds":3.0}
+```
+
+The existing five-second controller request timeout remains separate from the
+three-second movement duration. Timed-out SDK work keeps the controller locked
+until it ends, preventing overlapping commands. A timeout cannot cancel a command
+already sent by the SDK.
+
+The mobile shared client waits another six seconds after a successful XYZ
+response before `GET /state`, which returns controller PWM joint angles.
+The Android Manual screen has a card with X (cm), Y (cm), and Z (cm) stacked
+vertically. Its Send button submits all three values together; typing does not
+move the arm. The XYZ command and delay are shared with future iOS UI code.
+
+## Read end-effector position
+
+```sh
+curl http://192.168.149.1:8000/end-effector/position
+```
+
+```json
+{"x":0.0,"y":6.0,"z":18.0,"source":"controller_pwm_fk","units":"cm"}
+```
+
+Every call reads the current PWM positions for servos 3, 4, 5, and 6, subtracts
+SDK deviation offsets, and computes forward kinematics using the installed
+SDK's servo ranges and link lengths. It never returns a cached requested target.
+It does not move the robot or add a movement delay. A failed PWM read or invalid
+kinematics configuration returns 503.
+
+The conversion follows the geometry and pulse mapping in Hiwonder's official
+[MasterPi SDK](https://github.com/Hiwonder/MasterPi/tree/main/masterpi_sdk/kinematics_sdk/kinematics).
+The reference point is the SDK's gripper tip (closed gripper), in centimetres.
+The returned position is estimated from controller PWM, not measured by tool
+position sensors.

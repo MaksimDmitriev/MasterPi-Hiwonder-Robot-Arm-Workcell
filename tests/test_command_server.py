@@ -6,6 +6,7 @@ from http.server import HTTPServer
 from unittest.mock import Mock, call, patch
 
 from command_server import APIError, JOINTS, RobotController, make_handler
+from robot_kinematics import ArmCoordinate, UnreachableCoordinateError
 
 
 class CommandServerTests(unittest.TestCase):
@@ -19,7 +20,13 @@ class CommandServerTests(unittest.TestCase):
         self.actions = Mock()
         self.actions.attach_mock(self.board.pwm_servo_set_position, "move")
         self.actions.attach_mock(self.sleep, "sleep")
-        self.server = HTTPServer(("127.0.0.1", 0), make_handler(self.board))
+        self.ik = Mock()
+        self.ik.read_position.return_value = {"x": 0.0, "y": 6.0, "z": 18.0}
+        self.kinematics_factory = Mock(return_value=self.ik)
+        self.server = HTTPServer(
+            ("127.0.0.1", 0),
+            make_handler(self.board, kinematics_factory=self.kinematics_factory),
+        )
         self.thread = threading.Thread(target=self.server.serve_forever)
         self.thread.start()
 
@@ -39,7 +46,82 @@ class CommandServerTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_read_position_uses_fresh_pwm_and_does_not_move_or_wait(self):
+        status, payload = self.request(path="/end-effector/position", method="GET")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"x": 0.0, "y": 6.0, "z": 18.0,
+                                   "source": "controller_pwm_fk", "units": "cm"})
+        self.ik.read_position.assert_called_once_with({3: 1336, 4: 2460, 5: 1529, 6: 1480})
+        self.ik.move_to.assert_not_called()
+        self.board.pwm_servo_set_position.assert_not_called()
+        self.sleep.assert_not_called()
+        self.positions[6] = 1700
+        self.request(path="/end-effector/position", method="GET")
+        self.assertEqual(self.ik.read_position.call_args.args[0][6], 1700)
+
+    def test_failed_position_read_does_not_return_a_cached_target(self):
+        self.request('{"x":0,"y":6,"z":18}', "/end-effector/position")
+        self.board.pwm_servo_read_position.side_effect = lambda servo_id: None
+        self.assertEqual(self.request(path="/end-effector/position", method="GET")[0], 503)
+        self.ik.read_position.assert_not_called()
+
+    def test_invalid_kinematics_calibration_is_reported_as_unavailable(self):
+        self.ik.read_position.side_effect = ValueError("invalid calibration")
+        self.assertEqual(self.request(path="/end-effector/position", method="GET")[0], 503)
+        self.ik.move_to.assert_not_called()
+
+    def test_position_endpoint_calls_move_to_with_xyz_and_three_second_duration(self):
+        self.request('{"x":-5.5,"y":0,"z":18.25}', "/end-effector/position")
+        self.ik.move_to.assert_called_once_with(ArmCoordinate(-5.5, 0, 18.25), move_time_ms=3000)
+
+    def test_position_endpoint_acknowledges_target(self):
+        status, payload = self.request('{"x":-5.5,"y":0,"z":18.25}', "/end-effector/position")
+        self.assertEqual((status, payload), (200, {
+            "status": "sent", "target": {"x": -5.5, "y": 0, "z": 18.25}, "duration_seconds": 3.0,
+        }))
+
+    def test_position_endpoint_reuses_the_pwm_controller_board(self):
+        self.request('{"x":0,"y":6,"z":18}', "/end-effector/position")
+        self.request('{"x":1,"y":6,"z":18}', "/end-effector/position")
+        self.kinematics_factory.assert_called_once_with(self.board)
+
+    def test_invalid_coordinates_do_not_load_ik_or_move(self):
+        for body in ('null', '[]', '{}', '{"x":0,"y":0}',
+                     '{"x":0,"y":0,"z":0,"pitch":0}',
+                     '{"x":true,"y":0,"z":0}', '{"x":"1","y":0,"z":0}',
+                     '{"x":NaN,"y":0,"z":0}', '{"x":0,"y":Infinity,"z":0}',
+                     '{"x":0,"y":0,"z":null}',
+                     '{"x":' + '9' * 400 + ',"y":0,"z":0}'):
+            with self.subTest(body=body[:80]):
+                self.assertEqual(self.request(body, "/end-effector/position")[0], 400)
+        self.kinematics_factory.assert_not_called()
+        self.ik.move_to.assert_not_called()
+        self.sleep.assert_not_called()
+
+    def test_unreachable_position_returns_422_without_wait_or_readback(self):
+        self.ik.move_to.side_effect = UnreachableCoordinateError("unreachable")
+        status, payload = self.request('{"x":1000,"y":0,"z":0}', "/end-effector/position")
+        self.assertEqual(status, 422)
+        self.assertIn("unreachable", payload["error"])
+        self.sleep.assert_not_called()
+        self.board.pwm_servo_read_position.assert_not_called()
+
+    def test_ik_loading_failure_returns_503_and_can_be_retried(self):
+        self.kinematics_factory.side_effect = ImportError("SDK missing")
+        self.assertEqual(self.request('{"x":0,"y":6,"z":18}', "/end-effector/position")[0], 503)
+        self.sleep.assert_not_called()
+        self.kinematics_factory.side_effect = None
+        self.assertEqual(self.request('{"x":0,"y":6,"z":18}', "/end-effector/position")[0], 200)
+
+    def test_ik_failure_does_not_retry_or_wait(self):
+        self.ik.move_to.side_effect = RuntimeError("offline")
+        with self.assertLogs(level="ERROR"):
+            self.assertEqual(self.request('{"x":0,"y":6,"z":18}', "/end-effector/position")[0], 500)
+        self.ik.move_to.assert_called_once()
+        self.sleep.assert_not_called()
+
     def test_startup_does_not_move_arm(self):
+        self.kinematics_factory.assert_not_called()
         self.board.pwm_servo_set_position.assert_not_called()
         self.sleep.assert_not_called()
 
@@ -49,7 +131,7 @@ class CommandServerTests(unittest.TestCase):
         self.assertEqual(payload["status"], "sent")
         self.assertEqual(payload["target"]["pulse"], 1530)
         self.assertEqual(self.actions.mock_calls,
-                         [call.move(1.5, [[6, 1530]]), call.sleep(1.5)])
+                         [call.move(3.0, [[6, 1530]]), call.sleep(3.0)])
 
     def test_invalid_requests_do_not_move_arm(self):
         for body in ('bad json', 'null', '[]', '{}',
@@ -102,7 +184,7 @@ class CommandServerTests(unittest.TestCase):
                     self.assertEqual(payload["target"]["pulse"], 1400 + delta)
                     self.assertEqual(payload["applied_delta_pulse"], delta)
                     self.assertFalse(payload["limited"])
-                    self.board.pwm_servo_set_position.assert_called_with(1.5, [[servo_id, 1400 + delta]])
+                    self.board.pwm_servo_set_position.assert_called_with(3.0, [[servo_id, 1400 + delta]])
 
     def test_steps_clamp_at_limits_and_skip_redundant_moves(self):
         for start, direction, target in ((2480, "increase", 2500),
@@ -120,7 +202,7 @@ class CommandServerTests(unittest.TestCase):
                     self.assertEqual(payload["status"], "unchanged")
                     self.board.pwm_servo_set_position.assert_not_called()
                 else:
-                    self.board.pwm_servo_set_position.assert_called_once_with(1.5, [[1, target]])
+                    self.board.pwm_servo_set_position.assert_called_once_with(3.0, [[1, target]])
 
     def test_invalid_steps_do_not_read_or_move(self):
         for body in ('null', '[]', '{}', '{"direction":"up"}',
@@ -156,7 +238,7 @@ class CommandServerTests(unittest.TestCase):
                     self.assertEqual(status, 200)
                     self.assertEqual(payload["requested_angle_degrees"], angle)
                     self.assertEqual(payload["target"]["pulse"], pulse)
-                    self.board.pwm_servo_set_position.assert_called_with(1.5, [[servo_id, pulse]])
+                    self.board.pwm_servo_set_position.assert_called_with(3.0, [[servo_id, pulse]])
 
     def test_invalid_absolute_angles_never_access_controller(self):
         for body in ('null', '[]', '{}', '{"angle_degrees":90.01}',
@@ -182,6 +264,32 @@ class CommandServerTests(unittest.TestCase):
 
 
 class ControllerTimeoutTests(unittest.TestCase):
+    def test_delayed_ik_loading_cannot_trigger_late_movement(self):
+        ik = Mock()
+        release_load = threading.Event()
+        entered_load = threading.Event()
+
+        def load(board):
+            entered_load.set()
+            release_load.wait(2)
+            return ik
+
+        controller = RobotController(Mock(), timeout=0.05, kinematics_factory=load)
+        try:
+            with self.assertRaisesRegex(APIError, "timed out"):
+                controller.execute(
+                    lambda: controller.set_end_effector_position({"x": 0, "y": 6, "z": 18}),
+                    may_move=True,
+                )
+            self.assertTrue(entered_load.is_set())
+            with self.assertRaisesRegex(APIError, "busy"):
+                controller.execute(controller.state)
+        finally:
+            release_load.set()
+        self.assertTrue(controller.lock.acquire(timeout=1))
+        controller.lock.release()
+        ik.move_to.assert_not_called()
+
     def test_delayed_read_cannot_trigger_late_movement_or_overlap(self):
         board = Mock()
         release_read = threading.Event()
