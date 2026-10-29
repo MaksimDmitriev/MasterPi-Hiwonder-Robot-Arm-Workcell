@@ -68,26 +68,36 @@ From a computer on the same network, replace `ROBOT_IP` with the robot's IP:
 curl --max-time 10 http://ROBOT_IP:8000/state
 ```
 
-Example response **if the controller reports the saved home pulses**:
+Example response (illustrative values):
 
 ```json
 {
-  "source": "controller_pwm",
-  "angle_reference": "1500 PWM = 0 degrees; 500..2500 PWM = -90..90 degrees",
   "joints": {
-    "J1": {"servo_id": 1, "role": "gripper", "pulse": 2500, "angle_degrees": 90.0},
-    "J3": {"servo_id": 3, "role": "joint", "pulse": 1336, "angle_degrees": -14.76},
-    "J4": {"servo_id": 4, "role": "joint", "pulse": 2460, "angle_degrees": 86.4},
-    "J5": {"servo_id": 5, "role": "joint", "pulse": 1529, "angle_degrees": 2.61},
-    "J6": {"servo_id": 6, "role": "base", "pulse": 1480, "angle_degrees": -1.8}
-  }
+    "J1": 0.0,
+    "J3": 12.51,
+    "J4": 0.0,
+    "J5": 0.0,
+    "J6": 0.0
+  },
+  "end_effector_position": {"x": 0.0, "y": 6.0, "z": 18.0}
 }
 ```
 
-Every request reads all five channels from the controller, sequentially. The
-response is not cached or an atomic hardware snapshot. A missing/invalid reading
-returns HTTP 503, rather than substituting a saved command or home value.
-Controller PWM readback does not prove that the physical servo reached its target.
+Joint values are degrees; XYZ values are centimetres. Each request reads all five
+controller channels exactly once, sequentially under one exclusive controller
+lock. The server converts these readings to joint angles and uses the same PWM
+values for servos 3–6 to calculate end-effector XYZ with forward kinematics.
+The response has no diagnostic servo IDs, PWM, source, or units fields.
+
+Both sections are returned together only after all reads and calculations succeed.
+Missing/invalid PWM readings, unavailable IK SDK, or invalid kinematics return 503
+with an error, without partial state or cached targets. A state request never
+moves the robot. Controller PWM readback does not prove physical arrival.
+
+The former flat `/state` response and separate `GET /end-effector/position` have
+been replaced by this combined response. The removed GET route returns 404.
+`POST /end-effector/position` remains available and now returns 204 on success.
+Deploy mobile and robot together.
 
 ## POST /joints/{joint}/step
 
@@ -113,62 +123,80 @@ to 500–2500, and sends only that channel with a 3-second duration. Increase an
 decrease refer to pulse direction; physical rotation depends on servo mounting.
 No client-supplied step size is accepted.
 
-For J6 starting at 1480, an increase responds:
+Success returns **204 No Content**, after waiting for the movement duration.
+Near a limit, a step can be smaller than 50 PWM units and still succeeds with
+204: for example, 2480 + 50 moves to 2500.
+
+An outward step from an existing boundary (2500 + increase, or 500 + decrease)
+returns **409 Conflict**, with no movement and no movement-duration wait:
 
 ```json
-{
-  "status": "sent",
-  "joint": "J6",
-  "direction": "increase",
-  "previous_pulse": 1480,
-  "applied_delta_pulse": 50,
-  "limited": false,
-  "target": {"servo_id": 6, "role": "base", "pulse": 1530, "angle_degrees": 2.7}
-}
+{"error":"Joint angle limit reached"}
 ```
 
-`target` describes the command sent; the response waits for the movement duration
-but does not verify physical arrival. Query `/state` to read the controller again.
-Near a limit the applied step can be smaller than 50 and `limited` is true. At the
-limit an outward step sends nothing and returns `status: "unchanged"` with zero
-delta. Requests execute serially. Avoid running another app that controls the
-same channels or reads the same serial connection at the same time.
+An inward step from either boundary is allowed. `GET /state` provides fresh
+reported angles and XYZ after successful movement. The response acknowledges
+movement without verifying physical arrival. Requests execute serially; the
+controller lock prevents overlapping SDK access.
 
-## POST /joints/{joint}/angle
+## POST /joints/angles
 
-Set a single joint to an absolute angle (decimal values from −90° to +90°):
+Set one or more joints to absolute angles, in degrees:
 
 ```sh
-curl --max-time 10 -X POST http://ROBOT_IP:8000/joints/J6/angle \
+curl --max-time 10 -i -X POST http://ROBOT_IP:8000/joints/angles \
   -H 'Content-Type: application/json' \
-  -d '{"angle_degrees":12.5}'
+  -d '{"J1":12.5,"J3":23.5}'
 ```
 
-The server reads the current pulse, converts the requested angle to the nearest
-integer PWM pulse using `round(1500 + angle_degrees * 2000 / 180)`, and moves only
-that joint over 3 seconds. If the pulse already matches, no movement is sent.
-Values outside −90…90, non-finite values, booleans, strings, and extra fields
-return HTTP 400 without accessing the controller. J2 returns HTTP 404.
-The response includes `status`, `joint`, `requested_angle_degrees`,
-`previous_pulse`, and `target` (the same pulse/angle structure as step responses).
-PWM rounding means the target can differ slightly from the requested decimal.
-Query `/state` for controller readback; the target is not measured arrival.
-The same serialization and timeout rules as step commands apply.
+The body must be a nonempty subset of J1, J3, J4, J5, and J6. Each value must
+be a finite JSON number from −90 to +90, inclusive. Unknown keys, booleans,
+strings, nulls, and invalid angles reject the entire batch with HTTP 400 before
+any controller access. To send all angles, include all five keys.
+
+Under the exclusive controller lock, the server reads every requested joint and
+converts angles to PWM with the existing rounding:
+`round(1500 + angle_degrees * 2000 / 180)`. After all reads succeed, it sends
+changed targets together in one `pwm_servo_set_position` call lasting three
+seconds, then waits once for movement completion. An unchanged batch sends no
+movement and does not wait. A failed or timed-out read cannot dispatch movement.
+
+Success returns **204 No Content**, including an unchanged batch. There is no
+JSON acknowledgment to decode. Query `/state` for fresh controller readings;
+PWM rounding can make these differ slightly from requested values. The old
+`POST /joints/{joint}/angle` endpoint has been removed and returns 404.
+
+Deploy this API and the updated mobile client together: both the `/state`
+response shape and the absolute-angle endpoint have changed. The mobile client
+reads `/state` immediately after the angle acknowledgment. Enter sends one field;
+**Send all angles to robot** sends all five valid drafts. A successful readback
+replaces every draft, including unsent edits, even if reported angles are
+unchanged. A failed read preserves drafts. The existing XYZ delay is unchanged.
 
 ## Errors and timeouts
 
 Errors return JSON with an `error` string:
 
-- **400:** malformed JSON, invalid fields/direction, or body outside 1–4096 bytes.
+- **400:** malformed JSON, invalid fields/direction/angle batch, or body outside 1–4096 bytes.
 - **404:** unknown endpoint or joint, including J2.
 - **408:** request body reception timed out.
+- **409:** an outward step was requested from an existing PWM limit.
+- **422:** an end-effector coordinate is unreachable.
 - **503:** controller read unavailable/invalid, request timed out, or controller busy.
 - **500:** unexpected SDK/movement failure.
+
+For POST commands, 400, 404, 409, and 422 are rejections before movement is
+dispatched. Mobile handles them as `RobotCommandRejectedException`, preserves the
+last successful angles, XYZ, and readback revision, and displays the error in a
+snackbar while remaining Connected. Those readings are a previous snapshot, not
+a new measurement. Controller failures (503), unexpected failures (500), and a
+failed readback after a successful command are not treated as harmless rejections;
+the client clears readings when the command outcome may be uncertain.
 
 Controller operations have a five-second response deadline. A blocked SDK call
 keeps exclusive access until it finishes; subsequent requests return 503 instead
 of queuing movements. A read that completes after the deadline cannot initiate a
-step. An already-started SDK write cannot be cancelled: after a movement timeout
+step or angle batch. An already-started SDK write cannot be cancelled: after a movement timeout
 or failure, query state before retrying, since another relative step could cause
 additional movement. Restart the server if the SDK remains blocked indefinitely.
 
@@ -211,11 +239,7 @@ movement duration. Coordinates are in centimetres; pitch defaults to -90 degrees
 with a search range of -90 to 0 degrees. `MOVE_DURATION_SECONDS = 3.0` is shared by IK movements, direct
 `pwm_servo_set_position` commands, and `set_home.py`. `MOVE_DURATION_MS` converts
 that constant for IK. Commands retain the controller lock while waiting for the
-movement duration, then return an acknowledgment:
-
-```json
-{"status":"sent","target":{"x":-5.5,"y":0,"z":18.25},"duration_seconds":3.0}
-```
+movement duration, then return **204 No Content**, with no JSON body.
 
 The existing five-second controller request timeout remains separate from the
 three-second movement duration. Timed-out SDK work keeps the controller locked
@@ -223,29 +247,32 @@ until it ends, preventing overlapping commands. A timeout cannot cancel a comman
 already sent by the SDK.
 
 The mobile shared client waits another six seconds after a successful XYZ
-response before `GET /state`, which returns controller PWM joint angles.
+response before `GET /state`, which returns both angles and estimated XYZ.
 The Android Manual screen has a card with X (cm), Y (cm), and Z (cm) stacked
 vertically. Its Send button submits all three values together; typing does not
 move the arm. The XYZ command and delay are shared with future iOS UI code.
 
-## Read end-effector position
+## End-effector readback in /state
 
-```sh
-curl http://192.168.149.1:8000/end-effector/position
-```
-
-```json
-{"x":0.0,"y":6.0,"z":18.0,"source":"controller_pwm_fk","units":"cm"}
-```
-
-Every call reads the current PWM positions for servos 3, 4, 5, and 6, subtracts
-SDK deviation offsets, and computes forward kinematics using the installed
-SDK's servo ranges and link lengths. It never returns a cached requested target.
-It does not move the robot or add a movement delay. A failed PWM read or invalid
-kinematics configuration returns 503.
+The `end_effector_position` section of `GET /state` uses the installed SDK's servo
+ranges, deviation offsets, and link lengths. It computes XYZ from the same PWM
+sample used for the joint angles, without additional hardware reads. The reference
+point is the SDK's gripper tip (closed gripper), in centimetres. Position is
+estimated from controller PWM, not measured by tool position sensors.
 
 The conversion follows the geometry and pulse mapping in Hiwonder's official
 [MasterPi SDK](https://github.com/Hiwonder/MasterPi/tree/main/masterpi_sdk/kinematics_sdk/kinematics).
-The reference point is the SDK's gripper tip (closed gripper), in centimetres.
-The returned position is estimated from controller PWM, not measured by tool
-position sensors.
+
+## Mobile command integration
+
+All successful movement endpoints return an empty 204 response. Deploy the mobile
+and robot updates together so the client no longer tries to decode a JSON XYZ
+acknowledgment. The mobile plus/minus buttons issue one step per tap through the
+shared client; the robot computes each target from fresh controller PWM.
+
+The mobile client reads `/state` immediately after a successful angle or step
+acknowledgment. XYZ commands retain the additional six-second readback delay.
+A 409 limit error is shown as "Joint angle limit reached" in a snackbar, keeps
+the connection status Connected, and does not retry or request readback. Rejected
+commands preserve the last successful readings and UI drafts without advancing
+the readback revision. Failed readbacks preserve drafts but clear stored readings.

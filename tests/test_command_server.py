@@ -42,43 +42,55 @@ class CommandServerTests(unittest.TestCase):
             connection.request(method, path, body,
                                {"Content-Type": "application/json"})
             response = connection.getresponse()
-            return response.status, json.loads(response.read())
+            data = response.read()
+            return response.status, json.loads(data) if data else None
         finally:
             connection.close()
 
-    def test_read_position_uses_fresh_pwm_and_does_not_move_or_wait(self):
-        status, payload = self.request(path="/end-effector/position", method="GET")
-        self.assertEqual(status, 200)
-        self.assertEqual(payload, {"x": 0.0, "y": 6.0, "z": 18.0,
-                                   "source": "controller_pwm_fk", "units": "cm"})
+    def test_state_xyz_uses_the_same_pwm_readings_as_joint_angles(self):
+        self.request(path="/state", method="GET")
         self.ik.read_position.assert_called_once_with({3: 1336, 4: 2460, 5: 1529, 6: 1480})
-        self.ik.move_to.assert_not_called()
-        self.board.pwm_servo_set_position.assert_not_called()
-        self.sleep.assert_not_called()
-        self.positions[6] = 1700
-        self.request(path="/end-effector/position", method="GET")
-        self.assertEqual(self.ik.read_position.call_args.args[0][6], 1700)
 
-    def test_failed_position_read_does_not_return_a_cached_target(self):
-        self.request('{"x":0,"y":6,"z":18}', "/end-effector/position")
-        self.board.pwm_servo_read_position.side_effect = lambda servo_id: None
-        self.assertEqual(self.request(path="/end-effector/position", method="GET")[0], 503)
+    def test_state_xyz_uses_fresh_pwm_on_each_request(self):
+        self.ik.read_position.side_effect = lambda pulses: {"x": pulses[6], "y": 6.0, "z": 18.0}
+        self.request(path="/state", method="GET")
+        self.positions[6] = 1700
+        payload = self.request(path="/state", method="GET")[1]
+        self.assertEqual((payload["joints"]["J6"], payload["end_effector_position"]["x"]), (18.0, 1700))
+
+    def test_failed_pwm_read_returns_no_partial_state(self):
+        self.board.pwm_servo_read_position.side_effect = lambda servo: None if servo == 4 else self.positions[servo]
+        status, payload = self.request(path="/state", method="GET")
+        self.assertEqual((status, set(payload)), (503, {"error"}))
+
+    def test_failed_pwm_read_prevents_forward_kinematics(self):
+        self.board.pwm_servo_read_position.side_effect = lambda servo: None if servo == 4 else self.positions[servo]
+        self.request(path="/state", method="GET")
         self.ik.read_position.assert_not_called()
 
-    def test_invalid_kinematics_calibration_is_reported_as_unavailable(self):
+    def test_invalid_kinematics_returns_no_partial_state(self):
         self.ik.read_position.side_effect = ValueError("invalid calibration")
-        self.assertEqual(self.request(path="/end-effector/position", method="GET")[0], 503)
-        self.ik.move_to.assert_not_called()
+        status, payload = self.request(path="/state", method="GET")
+        self.assertEqual((status, set(payload)), (503, {"error"}))
+
+    def test_missing_kinematics_returns_no_partial_state(self):
+        self.kinematics_factory.side_effect = ImportError("SDK missing")
+        status, payload = self.request(path="/state", method="GET")
+        self.assertEqual((status, set(payload)), (503, {"error"}))
+
+    def test_removed_xyz_get_returns_404(self):
+        self.assertEqual(self.request(path="/end-effector/position", method="GET")[0], 404)
+
+    def test_removed_xyz_get_does_not_access_hardware(self):
+        self.request(path="/end-effector/position", method="GET")
+        self.assertEqual(self.board.mock_calls, [])
 
     def test_position_endpoint_calls_move_to_with_xyz_and_three_second_duration(self):
         self.request('{"x":-5.5,"y":0,"z":18.25}', "/end-effector/position")
         self.ik.move_to.assert_called_once_with(ArmCoordinate(-5.5, 0, 18.25), move_time_ms=3000)
 
-    def test_position_endpoint_acknowledges_target(self):
-        status, payload = self.request('{"x":-5.5,"y":0,"z":18.25}', "/end-effector/position")
-        self.assertEqual((status, payload), (200, {
-            "status": "sent", "target": {"x": -5.5, "y": 0, "z": 18.25}, "duration_seconds": 3.0,
-        }))
+    def test_position_endpoint_returns_empty_204(self):
+        self.assertEqual(self.request('{"x":-5.5,"y":0,"z":18.25}', "/end-effector/position"), (204, None))
 
     def test_position_endpoint_reuses_the_pwm_controller_board(self):
         self.request('{"x":0,"y":6,"z":18}', "/end-effector/position")
@@ -111,7 +123,7 @@ class CommandServerTests(unittest.TestCase):
         self.assertEqual(self.request('{"x":0,"y":6,"z":18}', "/end-effector/position")[0], 503)
         self.sleep.assert_not_called()
         self.kinematics_factory.side_effect = None
-        self.assertEqual(self.request('{"x":0,"y":6,"z":18}', "/end-effector/position")[0], 200)
+        self.assertEqual(self.request('{"x":0,"y":6,"z":18}', "/end-effector/position")[0], 204)
 
     def test_ik_failure_does_not_retry_or_wait(self):
         self.ik.move_to.side_effect = RuntimeError("offline")
@@ -126,12 +138,11 @@ class CommandServerTests(unittest.TestCase):
         self.sleep.assert_not_called()
 
     def test_step_moves_only_requested_servo_then_waits(self):
-        status, payload = self.request('{"direction":"increase"}')
-        self.assertEqual(status, 200)
-        self.assertEqual(payload["status"], "sent")
-        self.assertEqual(payload["target"]["pulse"], 1530)
-        self.assertEqual(self.actions.mock_calls,
-                         [call.move(3.0, [[6, 1530]]), call.sleep(3.0)])
+        self.request('{"direction":"increase"}')
+        self.assertEqual(self.actions.mock_calls, [call.move(3.0, [[6, 1530]]), call.sleep(3.0)])
+
+    def test_step_returns_empty_204(self):
+        self.assertEqual(self.request('{"direction":"increase"}'), (204, None))
 
     def test_invalid_requests_do_not_move_arm(self):
         for body in ('bad json', 'null', '[]', '{}',
@@ -155,54 +166,92 @@ class CommandServerTests(unittest.TestCase):
             self.assertEqual(self.request('{"direction":"increase"}')[0], 500)
         self.sleep.assert_not_called()
         self.board.pwm_servo_set_position.side_effect = None
-        self.assertEqual(self.request('{"direction":"increase"}')[0], 200)
+        self.assertEqual(self.request('{"direction":"increase"}')[0], 204)
 
-    def test_state_reads_every_joint_and_never_moves(self):
-        status, payload = self.request(path="/state", method="GET")
-        self.assertEqual(status, 200)
-        self.assertEqual(payload["source"], "controller_pwm")
-        self.assertEqual(set(payload["joints"]), set(JOINTS))
-        expected_angles = {"J1": 90, "J3": -14.76, "J4": 86.4,
-                           "J5": 2.61, "J6": -1.8}
-        for joint, servo_id in JOINTS.items():
-            self.assertEqual(payload["joints"][joint]["pulse"], self.positions[servo_id])
-            self.assertEqual(payload["joints"][joint]["angle_degrees"], expected_angles[joint])
+    def test_state_returns_angles_and_position_without_diagnostic_metadata(self):
+        self.assertEqual(self.request(path="/state", method="GET"), (200, {
+            "joints": {"J1": 90.0, "J3": -14.76, "J4": 86.4, "J5": 2.61, "J6": -1.8},
+            "end_effector_position": {"x": 0.0, "y": 6.0, "z": 18.0},
+        }))
+
+    def test_state_reads_every_joint(self):
+        self.request(path="/state", method="GET")
+        self.assertEqual(self.board.pwm_servo_read_position.call_args_list,
+                         [call(servo) for servo in JOINTS.values()])
+
+    def test_state_uses_fresh_readings(self):
+        self.request(path="/state", method="GET")
         self.positions[6] = 1500
-        self.assertEqual(self.request(path="/state", method="GET")[1]["joints"]["J6"]["pulse"], 1500)
+        self.assertEqual(self.request(path="/state", method="GET")[1]["joints"]["J6"], 0.0)
+
+    def test_state_never_moves(self):
+        self.request(path="/state", method="GET")
         self.board.pwm_servo_set_position.assert_not_called()
+
+    def test_state_never_issues_ik_movement(self):
+        self.request(path="/state", method="GET")
+        self.ik.move_to.assert_not_called()
+
+    def test_state_never_waits_for_movement(self):
+        self.request(path="/state", method="GET")
         self.sleep.assert_not_called()
 
     def test_step_each_joint_in_both_directions_from_fresh_readback(self):
+        expected = []
         for joint, servo_id in JOINTS.items():
             for direction, delta in (("increase", 50), ("decrease", -50)):
-                with self.subTest(joint=joint, direction=direction):
-                    self.positions[servo_id] = 1400
-                    status, payload = self.request(json.dumps({"direction": direction}),
-                                                   "/joints/" + joint + "/step")
-                    self.assertEqual(status, 200)
-                    self.assertEqual(payload["previous_pulse"], 1400)
-                    self.assertEqual(payload["target"]["pulse"], 1400 + delta)
-                    self.assertEqual(payload["applied_delta_pulse"], delta)
-                    self.assertFalse(payload["limited"])
-                    self.board.pwm_servo_set_position.assert_called_with(3.0, [[servo_id, 1400 + delta]])
+                self.positions[servo_id] = 1400
+                self.request(json.dumps({"direction": direction}), "/joints/" + joint + "/step")
+                expected.append(call(3.0, [[servo_id, 1400 + delta]]))
+        self.assertEqual(self.board.pwm_servo_set_position.call_args_list, expected)
 
-    def test_steps_clamp_at_limits_and_skip_redundant_moves(self):
-        for start, direction, target in ((2480, "increase", 2500),
-                                          (520, "decrease", 500),
-                                          (2500, "increase", 2500),
-                                          (500, "decrease", 500)):
-            with self.subTest(start=start):
-                self.board.pwm_servo_set_position.reset_mock()
-                self.positions[1] = start
-                status, payload = self.request(json.dumps({"direction": direction}), "/joints/J1/step")
-                self.assertEqual(status, 200)
-                self.assertEqual(payload["target"]["pulse"], target)
-                self.assertTrue(payload["limited"])
-                if start == target:
-                    self.assertEqual(payload["status"], "unchanged")
-                    self.board.pwm_servo_set_position.assert_not_called()
-                else:
-                    self.board.pwm_servo_set_position.assert_called_once_with(3.0, [[1, target]])
+    def test_step_near_upper_limit_moves_to_boundary(self):
+        self.positions[6] = 2480
+        self.request('{"direction":"increase"}')
+        self.board.pwm_servo_set_position.assert_called_once_with(3.0, [[6, 2500]])
+
+    def test_step_near_lower_limit_moves_to_boundary(self):
+        self.positions[6] = 520
+        self.request('{"direction":"decrease"}')
+        self.board.pwm_servo_set_position.assert_called_once_with(3.0, [[6, 500]])
+
+    def test_step_near_limit_still_returns_empty_204(self):
+        self.positions[6] = 2480
+        self.assertEqual(self.request('{"direction":"increase"}'), (204, None))
+
+    def test_increase_at_upper_limit_returns_conflict(self):
+        self.positions[6] = 2500
+        self.assertEqual(self.request('{"direction":"increase"}'),
+                         (409, {"error": "Joint angle limit reached"}))
+
+    def test_decrease_at_lower_limit_returns_conflict(self):
+        self.positions[6] = 500
+        self.assertEqual(self.request('{"direction":"decrease"}'),
+                         (409, {"error": "Joint angle limit reached"}))
+
+    def test_outward_steps_at_limits_never_dispatch_movement(self):
+        self.positions[6] = 2500
+        self.request('{"direction":"increase"}')
+        self.positions[6] = 500
+        self.request('{"direction":"decrease"}')
+        self.board.pwm_servo_set_position.assert_not_called()
+
+    def test_outward_steps_at_limits_never_wait(self):
+        self.positions[6] = 2500
+        self.request('{"direction":"increase"}')
+        self.positions[6] = 500
+        self.request('{"direction":"decrease"}')
+        self.sleep.assert_not_called()
+
+    def test_step_can_move_inward_from_upper_limit(self):
+        self.positions[6] = 2500
+        self.request('{"direction":"decrease"}')
+        self.board.pwm_servo_set_position.assert_called_once_with(3.0, [[6, 2450]])
+
+    def test_step_can_move_inward_from_lower_limit(self):
+        self.positions[6] = 500
+        self.request('{"direction":"increase"}')
+        self.board.pwm_servo_set_position.assert_called_once_with(3.0, [[6, 550]])
 
     def test_invalid_steps_do_not_read_or_move(self):
         for body in ('null', '[]', '{}', '{"direction":"up"}',
@@ -226,41 +275,119 @@ class CommandServerTests(unittest.TestCase):
 
     def test_single_element_sdk_results(self):
         self.board.pwm_servo_read_position.side_effect = lambda servo_id: [self.positions[servo_id]]
-        self.assertEqual(self.request(path="/state", method="GET")[1]["joints"]["J6"]["pulse"], 1480)
+        self.assertEqual(self.request(path="/state", method="GET")[1]["joints"]["J6"], -1.8)
 
-    def test_set_angle_decimal_and_limits_for_each_joint(self):
-        for joint, servo_id in JOINTS.items():
-            for angle, pulse in ((-90, 500), (90, 2500), (0, 1500), (12.5, 1639), (-12.5, 1361)):
-                with self.subTest(joint=joint, angle=angle):
-                    self.positions[servo_id] = 1400
-                    status, payload = self.request(json.dumps({"angle_degrees": angle}),
-                                                   "/joints/" + joint + "/angle")
-                    self.assertEqual(status, 200)
-                    self.assertEqual(payload["requested_angle_degrees"], angle)
-                    self.assertEqual(payload["target"]["pulse"], pulse)
-                    self.board.pwm_servo_set_position.assert_called_with(3.0, [[servo_id, pulse]])
+    def test_one_joint_returns_empty_204(self):
+        self.assertEqual(self.request('{"J6":12.5}', "/joints/angles"), (204, None))
 
-    def test_invalid_absolute_angles_never_access_controller(self):
-        for body in ('null', '[]', '{}', '{"angle_degrees":90.01}',
-                     '{"angle_degrees":-90.01}', '{"angle_degrees":true}',
-                     '{"angle_degrees":"12.5"}', '{"angle_degrees":NaN}',
-                     '{"angle_degrees":Infinity}', '{"angle_degrees":0,"extra":1}'):
-            self.assertEqual(self.request(body, "/joints/J6/angle")[0], 400)
-        self.assertEqual(self.request('{"angle_degrees":0}', "/joints/J2/angle")[0], 404)
-        self.board.pwm_servo_read_position.assert_not_called()
-        self.board.pwm_servo_set_position.assert_not_called()
+    def test_partial_batch_is_one_sdk_call(self):
+        self.request('{"J1":12.5,"J3":-12.5}', "/joints/angles")
+        self.board.pwm_servo_set_position.assert_called_once_with(3.0, [[1, 1639], [3, 1361]])
 
-    def test_identical_absolute_target_does_not_repeat_movement(self):
+    def test_all_five_targets_are_dispatched_together(self):
+        self.request('{"J1":0,"J3":0,"J4":0,"J5":0,"J6":0}', "/joints/angles")
+        self.board.pwm_servo_set_position.assert_called_once_with(
+            3.0, [[1, 1500], [3, 1500], [4, 1500], [5, 1500], [6, 1500]])
+
+    def test_both_angle_limits_are_converted_on_robot(self):
+        self.positions[1] = 1500
+        self.request('{"J1":-90,"J6":90}', "/joints/angles")
+        self.board.pwm_servo_set_position.assert_called_once_with(3.0, [[1, 500], [6, 2500]])
+
+    def test_reads_all_requested_joints_before_dispatch(self):
+        self.actions.attach_mock(self.board.pwm_servo_read_position, "read")
+        self.request('{"J1":0,"J3":0}', "/joints/angles")
+        self.assertEqual(self.actions.mock_calls, [call.read(1), call.read(3),
+                         call.move(3.0, [[1, 1500], [3, 1500]]), call.sleep(3.0)])
+
+    def test_batch_waits_once(self):
+        self.request('{"J1":0,"J3":0,"J6":0}', "/joints/angles")
+        self.sleep.assert_called_once_with(3.0)
+
+    def test_unchanged_batch_still_returns_empty_204(self):
         self.positions[6] = 1500
-        status, payload = self.request('{"angle_degrees":0}', "/joints/J6/angle")
-        self.assertEqual(status, 200)
-        self.assertEqual(payload["status"], "unchanged")
+        self.assertEqual(self.request('{"J6":0}', "/joints/angles"), (204, None))
+
+    def test_unchanged_batch_does_not_move(self):
+        self.positions[6] = 1500
+        self.request('{"J6":0}', "/joints/angles")
         self.board.pwm_servo_set_position.assert_not_called()
 
-    def test_absolute_angle_requires_valid_readback(self):
-        self.board.pwm_servo_read_position.side_effect = lambda servo_id: None
-        self.assertEqual(self.request('{"angle_degrees":0}', "/joints/J6/angle")[0], 503)
+    def test_unchanged_batch_does_not_wait(self):
+        self.positions[6] = 1500
+        self.request('{"J6":0}', "/joints/angles")
+        self.sleep.assert_not_called()
+
+    def test_only_changed_targets_are_dispatched(self):
+        self.positions[6] = 1500
+        self.request('{"J1":0,"J6":0}', "/joints/angles")
+        self.board.pwm_servo_set_position.assert_called_once_with(3.0, [[1, 1500]])
+
+    def test_invalid_batch_never_accesses_hardware(self):
+        self.request('{"J1":0,"J6":91}', "/joints/angles")
+        self.assertEqual(self.board.mock_calls, [])
+
+    def test_unknown_joint_never_accesses_hardware(self):
+        self.request('{"J1":0,"J2":0}', "/joints/angles")
+        self.assertEqual(self.board.mock_calls, [])
+
+    def test_failed_second_read_returns_503(self):
+        self.board.pwm_servo_read_position.side_effect = [1500, None]
+        self.assertEqual(self.request('{"J1":90,"J6":90}', "/joints/angles")[0], 503)
+
+    def test_failed_second_read_prevents_entire_batch(self):
+        self.board.pwm_servo_read_position.side_effect = [1500, None]
+        self.request('{"J1":90,"J6":90}', "/joints/angles")
         self.board.pwm_servo_set_position.assert_not_called()
+
+    def test_old_single_joint_endpoint_is_removed(self):
+        self.assertEqual(self.request('{"angle_degrees":0}', "/joints/J6/angle")[0], 404)
+
+    def test_rejects_malformed_batch(self):
+        self.assertEqual(self.request('bad json', "/joints/angles")[0], 400)
+
+    def test_rejects_null_batch(self):
+        self.assertEqual(self.request('null', "/joints/angles")[0], 400)
+
+    def test_rejects_list_batch(self):
+        self.assertEqual(self.request('[]', "/joints/angles")[0], 400)
+
+    def test_rejects_empty_batch(self):
+        self.assertEqual(self.request('{}', "/joints/angles")[0], 400)
+
+    def test_rejects_unknown_joint_batch(self):
+        self.assertEqual(self.request('{"J2":0}', "/joints/angles")[0], 400)
+
+    def test_rejects_above_limit_batch(self):
+        self.assertEqual(self.request('{"J6":90.01}', "/joints/angles")[0], 400)
+
+    def test_rejects_below_limit_batch(self):
+        self.assertEqual(self.request('{"J6":-90.01}', "/joints/angles")[0], 400)
+
+    def test_rejects_boolean_batch(self):
+        self.assertEqual(self.request('{"J6":true}', "/joints/angles")[0], 400)
+
+    def test_rejects_string_batch(self):
+        self.assertEqual(self.request('{"J6":"12.5"}', "/joints/angles")[0], 400)
+
+    def test_rejects_nan_batch(self):
+        self.assertEqual(self.request('{"J6":NaN}', "/joints/angles")[0], 400)
+
+    def test_rejects_infinity_batch(self):
+        self.assertEqual(self.request('{"J6":Infinity}', "/joints/angles")[0], 400)
+
+    def test_rejects_null_angle_batch(self):
+        self.assertEqual(self.request('{"J6":null}', "/joints/angles")[0], 400)
+
+    def test_rejects_legacy_shape_batch(self):
+        self.assertEqual(self.request('{"angle_degrees":0}', "/joints/angles")[0], 400)
+
+    def test_rejects_invalid_second_joint_batch(self):
+        self.assertEqual(self.request('{"J1":0,"J3":91}', "/joints/angles")[0], 400)
+
+    def test_rejects_huge_integer_batch(self):
+        self.assertEqual(self.request('{"J6":9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999}', "/joints/angles")[0], 400)
+
 
 
 class ControllerTimeoutTests(unittest.TestCase):
@@ -317,6 +444,75 @@ class ControllerTimeoutTests(unittest.TestCase):
         self.assertTrue(controller.lock.acquire(timeout=1))
         controller.lock.release()
         board.pwm_servo_set_position.assert_not_called()
+
+    def test_batch_does_not_dispatch_after_timed_out_read(self):
+        board = Mock()
+        release = threading.Event()
+        board.pwm_servo_read_position.side_effect = lambda servo: (release.wait(2), 1500)[1]
+        controller = RobotController(board, timeout=0.03)
+        try:
+            controller.execute(lambda: controller.set_angles({"J1": 90, "J6": 90}), may_move=True)
+        except APIError:
+            pass
+        finally:
+            release.set()
+        if not controller.lock.acquire(timeout=2):
+            raise RuntimeError("Controller worker did not finish")
+        controller.lock.release()
+        board.pwm_servo_set_position.assert_not_called()
+
+    def test_blocked_batch_retains_exclusive_controller_access(self):
+        board = Mock()
+        release = threading.Event()
+        board.pwm_servo_read_position.side_effect = lambda servo: (release.wait(2), 1500)[1]
+        controller = RobotController(board, timeout=0.03)
+        try:
+            try:
+                controller.execute(lambda: controller.set_angles({"J6": 90}), may_move=True)
+            except APIError:
+                pass
+            with self.assertRaisesRegex(APIError, "busy"):
+                controller.execute(controller.state)
+        finally:
+            release.set()
+            if controller.lock.acquire(timeout=2):
+                controller.lock.release()
+
+    def test_timed_out_state_read_never_runs_forward_kinematics(self):
+        board = Mock()
+        ik = Mock()
+        release = threading.Event()
+        board.pwm_servo_read_position.side_effect = lambda servo: (release.wait(2), 1500)[1]
+        controller = RobotController(board, timeout=0.03, kinematics_factory=lambda _: ik)
+        try:
+            controller.execute(controller.state)
+        except APIError:
+            pass
+        finally:
+            release.set()
+        if not controller.lock.acquire(timeout=2):
+            raise RuntimeError("Controller worker did not finish")
+        controller.lock.release()
+        ik.read_position.assert_not_called()
+
+    def test_blocked_combined_read_excludes_movement(self):
+        board = Mock()
+        release = threading.Event()
+        board.pwm_servo_read_position.side_effect = lambda servo: (release.wait(2), 1500)[1]
+        controller = RobotController(board, timeout=0.03, kinematics_factory=lambda _: Mock())
+        try:
+            try:
+                controller.execute(controller.state)
+            except APIError:
+                pass
+            with self.assertRaisesRegex(APIError, "busy"):
+                controller.execute(lambda: controller.set_angles({"J6": 90}), may_move=True)
+        finally:
+            release.set()
+            if controller.lock.acquire(timeout=2):
+                controller.lock.release()
+
+
 
 
 if __name__ == "__main__":

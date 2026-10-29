@@ -99,48 +99,47 @@ class RobotController:
         return value
 
     def state(self):
+        kinematics = self.get_kinematics()
+        pulses = {joint: self.read_pulse(joint) for joint in JOINTS}
+        self.check_deadline()
+        try:
+            position = kinematics.read_position(
+                {JOINTS[joint]: pulse for joint, pulse in pulses.items() if joint != "J1"}
+            )
+        except Exception as exc:
+            raise APIError(503, "Could not calculate end effector position from controller PWM") from exc
+        self.check_deadline()
         return {
-            "source": "controller_pwm",
-            "angle_reference": "1500 PWM = 0 degrees; 500..2500 PWM = -90..90 degrees",
-            "joints": {joint: joint_state(joint, self.read_pulse(joint)) for joint in JOINTS},
+            "joints": {joint: joint_state(joint, pulse)["angle_degrees"]
+                       for joint, pulse in pulses.items()},
+            "end_effector_position": position,
         }
 
     def step(self, joint, direction):
         previous = self.read_pulse(joint)
+        self.check_deadline()
         change = STEP_PULSE if direction == "increase" else -STEP_PULSE
         target = max(MIN_PULSE, min(MAX_PULSE, previous + change))
-        if target != previous:
-            self.check_deadline()
-            self.board.pwm_servo_set_position(
-                MOVE_DURATION_SECONDS, [[JOINTS[joint], target]],
-            )
-            time.sleep(MOVE_DURATION_SECONDS)
-        return {
-            "status": "sent" if target != previous else "unchanged",
-            "joint": joint,
-            "direction": direction,
-            "previous_pulse": previous,
-            "applied_delta_pulse": target - previous,
-            "limited": target != previous + change,
-            "target": joint_state(joint, target),
-        }
+        if target == previous:
+            raise APIError(409, "Joint angle limit reached")
+        self.check_deadline()
+        self.board.pwm_servo_set_position(
+            MOVE_DURATION_SECONDS, [[JOINTS[joint], target]],
+        )
+        time.sleep(MOVE_DURATION_SECONDS)
 
-    def set_angle(self, joint, angle):
-        previous = self.read_pulse(joint)
-        target = round(1500 + angle * 2000 / 180)
-        if target != previous:
-            self.check_deadline()
-            self.board.pwm_servo_set_position(
-                MOVE_DURATION_SECONDS, [[JOINTS[joint], target]],
-            )
+    def set_angles(self, angles):
+        positions = []
+        for joint, angle in angles.items():
+            previous = self.read_pulse(joint)
+            target = round(1500 + angle * 2000 / 180)
+            if target != previous:
+                positions.append([JOINTS[joint], target])
+        # A blocked read may finish after execute() has returned a timeout.
+        self.check_deadline()
+        if positions:
+            self.board.pwm_servo_set_position(MOVE_DURATION_SECONDS, positions)
             time.sleep(MOVE_DURATION_SECONDS)
-        return {
-            "status": "sent" if target != previous else "unchanged",
-            "joint": joint,
-            "requested_angle_degrees": angle,
-            "previous_pulse": previous,
-            "target": joint_state(joint, target),
-        }
 
     def get_kinematics(self):
         if self.kinematics is None:
@@ -151,17 +150,6 @@ class RobotController:
         self.check_deadline()
         return self.kinematics
 
-    def read_end_effector_position(self):
-        kinematics = self.get_kinematics()
-        pulses = {servo_id: self.read_pulse(joint) for joint, servo_id in JOINTS.items()
-                  if servo_id != 1}
-        self.check_deadline()
-        try:
-            position = kinematics.read_position(pulses)
-        except Exception as exc:
-            raise APIError(503, "Could not calculate end effector position from controller PWM") from exc
-        return {**position, "source": "controller_pwm_fk", "units": "cm"}
-
     def set_end_effector_position(self, coordinate):
         kinematics = self.get_kinematics()
         try:
@@ -171,11 +159,7 @@ class RobotController:
             )
         except UnreachableCoordinateError as exc:
             raise APIError(422, "End effector coordinate is unreachable") from exc
-        return {
-            "status": "sent",
-            "target": coordinate,
-            "duration_seconds": MOVE_DURATION_SECONDS,
-        }
+
 
 
 def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematics_factory=None):
@@ -206,7 +190,13 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
             except OSError as exc:
                 raise APIError(408, "Could not read request body in time") from exc
 
-        def run_operation(self, operation, may_move=False):
+        def respond_no_content(self):
+            self.send_response(204)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def run_operation(self, operation, may_move=False, no_content=False):
             try:
                 payload = controller.execute(operation, may_move=may_move)
             except APIError as exc:
@@ -218,37 +208,38 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
                     message += "; movement may have been sent. Read state before retrying"
                 self.respond(500, {"error": message})
             else:
-                self.respond(200, payload)
+                if no_content:
+                    self.respond_no_content()
+                else:
+                    self.respond(200, payload)
 
         def do_GET(self):
             if self.path == "/state":
                 self.run_operation(controller.state)
-            elif self.path == "/end-effector/position":
-                self.run_operation(controller.read_end_effector_position)
             else:
-                self.respond(404, {"error": "Use GET /state or GET /end-effector/position"})
+                self.respond(404, {"error": "Use GET /state"})
 
         def do_POST(self):
             parts = self.path.split("/")
             is_step = (len(parts) == 4 and parts[1] == "joints"
                        and parts[2] in JOINTS and parts[3] == "step")
-            is_angle = (len(parts) == 4 and parts[1] == "joints"
-                        and parts[2] in JOINTS and parts[3] == "angle")
+            is_angles = self.path == "/joints/angles"
             is_position = self.path == "/end-effector/position"
-            if not (is_step or is_angle or is_position):
+            if not (is_step or is_angles or is_position):
                 self.respond(404, {"error": "Unknown endpoint or joint"})
                 return
             try:
                 payload = self.read_body()
                 if is_step and payload not in ({"direction": "increase"}, {"direction": "decrease"}):
                     raise APIError(400, 'Expected {"direction":"increase"} or {"direction":"decrease"}')
-                if is_angle:
-                    if not isinstance(payload, dict) or set(payload) != {"angle_degrees"}:
-                        raise APIError(400, 'Expected {"angle_degrees": number}')
-                    angle = payload["angle_degrees"]
-                    if (type(angle) not in (int, float) or not -90 <= angle <= 90
-                            or not math.isfinite(angle)):
-                        raise APIError(400, "angle_degrees must be a finite number from -90 to 90")
+                if is_angles:
+                    if not isinstance(payload, dict) or not payload or not set(payload) <= set(JOINTS):
+                        raise APIError(400, "Expected a nonempty map of J1, J3, J4, J5, J6 to angles")
+                    for joint, angle in payload.items():
+                        if type(angle) not in (int, float) or not -90 <= angle <= 90:
+                            raise APIError(400, joint + " angle must be a finite number from -90 to 90")
+                        if not math.isfinite(angle):
+                            raise APIError(400, joint + " angle must be a finite number from -90 to 90")
                 if is_position:
                     if not isinstance(payload, dict) or set(payload) != {"x", "y", "z"}:
                         raise APIError(400, 'Expected {"x": number, "y": number, "z": number}')
@@ -264,11 +255,13 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
                 self.respond(exc.status, {"error": str(exc)})
                 return
             if is_position:
-                self.run_operation(lambda: controller.set_end_effector_position(payload), may_move=True)
-            elif is_angle:
-                self.run_operation(lambda: controller.set_angle(parts[2], angle), may_move=True)
+                self.run_operation(lambda: controller.set_end_effector_position(payload),
+                                   may_move=True, no_content=True)
+            elif is_angles:
+                self.run_operation(lambda: controller.set_angles(payload), may_move=True, no_content=True)
             else:
-                self.run_operation(lambda: controller.step(parts[2], payload["direction"]), may_move=True)
+                self.run_operation(lambda: controller.step(parts[2], payload["direction"]),
+                                   may_move=True, no_content=True)
 
     return CommandHandler
 
