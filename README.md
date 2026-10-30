@@ -23,6 +23,18 @@ rsync -av --delete \
 `--delete` removes destination files that no longer exist locally, except files
 matched by the exclusions.
 
+Connect to the robot over SSH:
+
+```sh
+ssh pi@192.168.149.1
+```
+
+Password:
+
+```text
+raspberrypi
+```
+
 Run on the robot:
 
 ```sh
