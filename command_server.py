@@ -7,6 +7,7 @@ import math
 import sys
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from robot_kinematics import ArmCoordinate, UnreachableCoordinateError
@@ -19,6 +20,7 @@ MIN_PULSE = 500
 MAX_PULSE = 2500
 CONTROLLER_TIMEOUT_SECONDS = 5.0
 JOINTS = {"J1": 1, "J3": 3, "J4": 4, "J5": 5, "J6": 6}
+LOGGER = logging.getLogger(__name__)
 
 
 class APIError(Exception):
@@ -53,26 +55,34 @@ class RobotController:
         self.kinematics_factory = kinematics_factory or create_kinematics
         self.kinematics = None
 
-    def execute(self, operation, may_move=False):
+    def execute(self, operation, may_move=False, request_id="local"):
         # A stalled SDK call retains this lock. Never queue a movement that could
         # execute later after its HTTP request has already failed.
         if not self.lock.acquire(blocking=False):
+            LOGGER.warning("Controller busy request_id=%s may_move=%s", request_id, may_move)
             raise APIError(503, "Controller is busy with a previous request")
         self.deadline = time.monotonic() + self.timeout
         done = threading.Event()
         result = {}
 
         def work():
+            started = time.monotonic()
+            LOGGER.info("Controller operation started may_move=%s", may_move)
             try:
                 result["value"] = operation()
             except Exception as exc:
                 result["error"] = exc
             finally:
+                LOGGER.info("Controller worker finished elapsed_ms=%.1f failed=%s",
+                            (time.monotonic() - started) * 1000, "error" in result)
                 self.lock.release()
                 done.set()
 
-        threading.Thread(target=work, daemon=True).start()
+        threading.Thread(target=work, daemon=True, name="robot-" + request_id).start()
         if not done.wait(self.timeout):
+            LOGGER.error("Controller timeout request_id=%s timeout_seconds=%s may_move=%s; "
+                         "worker retains lock until SDK call finishes",
+                         request_id, self.timeout, may_move)
             message = "Controller request timed out"
             if may_move:
                 message += "; movement may have been sent. Read state before retrying"
@@ -87,21 +97,29 @@ class RobotController:
 
     def read_pulse(self, joint):
         self.check_deadline()
+        started = time.monotonic()
+        LOGGER.info("PWM read started joint=%s servo_id=%s", joint, JOINTS[joint])
         try:
             value = self.board.pwm_servo_read_position(JOINTS[joint])
         except Exception as exc:
             raise APIError(503, "Could not read controller position for " + joint) from exc
+        LOGGER.debug("PWM raw result joint=%s value=%r type=%s elapsed_ms=%.1f",
+                     joint, value, type(value).__name__, (time.monotonic() - started) * 1000)
         # SDK versions may return a scalar or a one-element list/tuple.
         if isinstance(value, (list, tuple)) and len(value) == 1:
             value = value[0]
         if type(value) is not int or not MIN_PULSE <= value <= MAX_PULSE:
             raise APIError(503, "No valid controller position for " + joint)
+        LOGGER.info("PWM read completed joint=%s pulse=%s elapsed_ms=%.1f",
+                    joint, value, (time.monotonic() - started) * 1000)
         return value
 
     def state(self):
+        LOGGER.info("State read started")
         kinematics = self.get_kinematics()
         pulses = {joint: self.read_pulse(joint) for joint in JOINTS}
         self.check_deadline()
+        LOGGER.info("Forward kinematics started")
         try:
             position = kinematics.read_position(
                 {JOINTS[joint]: pulse for joint, pulse in pulses.items() if joint != "J1"}
@@ -109,6 +127,8 @@ class RobotController:
         except Exception as exc:
             raise APIError(503, "Could not calculate end effector position from controller PWM") from exc
         self.check_deadline()
+        LOGGER.debug("Forward kinematics result=%r", position)
+        LOGGER.info("State read completed")
         return {
             "joints": {joint: joint_state(joint, pulse)["angle_degrees"]
                        for joint, pulse in pulses.items()},
@@ -143,10 +163,12 @@ class RobotController:
 
     def get_kinematics(self):
         if self.kinematics is None:
+            LOGGER.info("Kinematics SDK loading started")
             try:
                 self.kinematics = self.kinematics_factory(self.board)
             except Exception as exc:
                 raise APIError(503, "Could not load MasterPi inverse kinematics") from exc
+            LOGGER.info("Kinematics SDK loading completed")
         self.check_deadline()
         return self.kinematics
 
@@ -168,14 +190,57 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
     class CommandHandler(BaseHTTPRequestHandler):
         timeout = 5
 
+        def handle_one_request(self):
+            self.request_id = uuid.uuid4().hex[:12]
+            self.response_started = False
+            started = time.monotonic()
+            LOGGER.info("HTTP connection accepted request_id=%s client=%s",
+                        self.request_id, self.client_address)
+            try:
+                super().handle_one_request()
+            except Exception:
+                LOGGER.exception("Unhandled HTTP failure request_id=%s request=%r response_started=%s",
+                                 self.request_id, getattr(self, "requestline", ""), self.response_started)
+                self.close_connection = True
+                if not self.response_started and hasattr(self, "request_version"):
+                    try:
+                        self.respond(500, {"error": "Robot request failed"})
+                    except OSError:
+                        LOGGER.exception("Could not send error response request_id=%s", self.request_id)
+            finally:
+                LOGGER.info("HTTP request finished request_id=%s elapsed_ms=%.1f",
+                            self.request_id, (time.monotonic() - started) * 1000)
+
+        def log_message(self, format, *args):
+            LOGGER.info("HTTP request_id=%s %s", self.request_id, format % args)
+
+        def send_response(self, code, message=None):
+            self.response_started = True
+            super().send_response(code, message)
+            self.send_header("X-Request-ID", self.request_id)
+            # This HTTP/1.0 handler closes after one request. Tell pooled clients
+            # before they try to reuse the command socket for immediate readback.
+            self.send_header("Connection", "close")
+            self.close_connection = True
+
         def respond(self, status, payload):
-            body = json.dumps(payload).encode("utf-8")
+            try:
+                body = json.dumps(payload, allow_nan=False).encode("utf-8")
+            except (TypeError, ValueError, OverflowError):
+                # Encode before sending headers so a bad SDK result cannot turn
+                # into an EOF while the client waits for the HTTP status line.
+                LOGGER.exception("Response JSON serialization failed request_id=%s status=%s",
+                                 self.request_id, status)
+                status = 500
+                body = b'{"error":"Could not serialize robot response"}'
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            LOGGER.info("HTTP response sent request_id=%s status=%s bytes=%s",
+                        self.request_id, status, len(body))
 
         def read_body(self):
             try:
@@ -195,14 +260,19 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", "0")
             self.end_headers()
+            LOGGER.info("HTTP response sent request_id=%s status=204 bytes=0", self.request_id)
 
         def run_operation(self, operation, may_move=False, no_content=False):
+            LOGGER.info("HTTP dispatch request_id=%s method=%s path=%s may_move=%s",
+                        self.request_id, self.command, self.path, may_move)
             try:
-                payload = controller.execute(operation, may_move=may_move)
+                payload = controller.execute(operation, may_move=may_move, request_id=self.request_id)
             except APIError as exc:
+                LOGGER.warning("Robot API error request_id=%s status=%s message=%s",
+                               self.request_id, exc.status, exc, exc_info=exc.status >= 500)
                 self.respond(exc.status, {"error": str(exc)})
             except Exception:
-                logging.exception("Robot request failed")
+                LOGGER.exception("Robot request failed request_id=%s", self.request_id)
                 message = "Robot request failed"
                 if may_move:
                     message += "; movement may have been sent. Read state before retrying"
@@ -270,7 +340,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--log-level", choices=("DEBUG", "INFO", "WARNING", "ERROR"), default="INFO")
     args = parser.parse_args()
+    logging.basicConfig(level=args.log_level,
+                        format="%(asctime)s %(levelname)s [%(threadName)s] %(message)s")
 
     sys.path.insert(0, "/home/pi/MasterPi/masterpi_sdk/common_sdk")
     from common.ros_robot_controller_sdk import Board
@@ -279,6 +352,7 @@ def main():
     if not callable(getattr(board, "pwm_servo_read_position", None)):
         parser.error("Installed Board SDK does not support pwm_servo_read_position")
     board.enable_reception()
+    LOGGER.info("Controller reception enabled; controller_timeout_seconds=%s", CONTROLLER_TIMEOUT_SECONDS)
     # HTTP requests and all SDK reads/movements execute serially.
     with HTTPServer((args.host, args.port), make_handler(board)) as server:
         print("Listening on http://{}:{} (Ctrl+C to stop)".format(

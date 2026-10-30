@@ -46,6 +46,71 @@ Use `--host 127.0.0.1` for robot-local access or `--port 8001` to change the por
 The default is `0.0.0.0:8000`, with no authentication; use a trusted local network.
 Stop with Ctrl+C. Running `set_home.py` separately still commands the saved home pose.
 
+## Debugging failed readback
+
+Run the updated server on the robot with detailed logs captured to a file:
+
+```sh
+cd ~/masterPi-Hiwonder-Robot-Arm-Workcell
+python3 -u command_server.py --log-level DEBUG 2>&1 | tee readback-debug.log
+```
+
+Stop the existing server before starting this command, so port 8000 belongs to
+the process whose logs you are watching. Deploy the updated `command_server.py`
+alongside `robot_kinematics.py` first. INFO logs are enabled by default; DEBUG
+also records raw SDK result values/types and calculated XYZ.
+
+Test readback without sending a movement command, first on the robot:
+
+```sh
+curl --noproxy '*' -v --max-time 10 http://127.0.0.1:8000/state
+```
+
+Then repeat from the computer on the robot network:
+
+```sh
+curl --noproxy '*' -v --max-time 10 http://192.168.149.1:8000/state
+```
+
+The mobile command sequence is `POST` → empty `204` acknowledgment → `GET /state`
+(XYZ commands wait another six seconds before the GET). An OkHttp
+`unexpected end of stream` with an EOF while reading the status line means the
+connection ended before an HTTP response status arrived. It does not identify
+the server-side cause or mean the preceding command failed to move the arm.
+Use GET alone while investigating readback.
+
+The HTTP/1.0 server closes the socket after each response and explicitly sends
+`Connection: close` on acknowledgments, state responses, and errors. Without
+this header, OkHttp can pool the command's socket and attempt the next GET on
+that closing connection. This can produce `unexpected end of stream` without
+any new connection or `/state` dispatch in the server log. Keep automatic
+movement retries disabled; deploy the server header fix instead.
+
+Each accepted connection receives a `request_id`, also returned in the
+`X-Request-ID` response header. The controller worker's thread name is
+`robot-<request_id>`, matching its HTTP logs. Logs show:
+
+- HTTP acceptance, method/path dispatch, response status/byte count, and elapsed time.
+- Kinematics SDK loading, each joint's PWM read start/completion, and forward kinematics.
+- Controller timeouts and busy rejections; a timed-out SDK worker retains the lock
+  until it finishes, and its later completion is logged separately.
+- Full tracebacks for controller/kinematics failures, including underlying exceptions
+  previously hidden behind HTTP 503 messages, plus serialization/socket failures.
+
+If the last stage is a PWM read start followed by a timeout, that SDK call is
+blocked. A 503 traceback identifies SDK loading, calibration, or read failures.
+A response serialization error now returns JSON HTTP 500 before any success
+headers are sent; previously an unencodable result could close the connection
+without an HTTP response. This is one possible EOF cause, not a diagnosis from
+the Android exception alone.
+
+If robot-local curl succeeds but remote curl fails, investigate the listener and
+network path. If there is no accepted-connection log for a failed attempt, verify
+the robot IP/port and which server process owns it. A process crash or termination
+can still end a connection without an application traceback; check the terminal
+or service supervisor logs in that case. If the robot uses systemd, capture the
+actual unit's journal as well with `journalctl -u <unit-name> -f`.
+
 ## Joint identifiers and angles
 
 Identifiers follow the physical servo channel numbers, rather than renumbering

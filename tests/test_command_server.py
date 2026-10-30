@@ -51,6 +51,70 @@ class CommandServerTests(unittest.TestCase):
         self.request(path="/state", method="GET")
         self.ik.read_position.assert_called_once_with({3: 1336, 4: 2460, 5: 1529, 6: 1480})
 
+    def test_unserializable_state_returns_500_instead_of_closing_connection(self):
+        self.ik.read_position.return_value = {"x": object(), "y": 6.0, "z": 18.0}
+        with self.assertLogs("command_server", level="ERROR") as logs:
+            status, payload = self.request(path="/state", method="GET")
+        self.assertEqual((status, payload), (500, {"error": "Could not serialize robot response"}))
+        self.assertIn("Response JSON serialization failed request_id=", "\n".join(logs.output))
+        self.assertIn("TypeError", "\n".join(logs.output))
+        self.ik.read_position.return_value = {"x": 0.0, "y": 6.0, "z": 18.0}
+        self.assertEqual(self.request(path="/state", method="GET")[0], 200)
+        self.board.pwm_servo_set_position.assert_not_called()
+        self.ik.move_to.assert_not_called()
+
+    def test_nonfinite_state_returns_json_error(self):
+        self.ik.read_position.return_value = {"x": float("nan"), "y": 6.0, "z": 18.0}
+        with self.assertLogs("command_server", level="ERROR"):
+            self.assertEqual(self.request(path="/state", method="GET"),
+                             (500, {"error": "Could not serialize robot response"}))
+
+    def test_read_failure_logs_original_sdk_exception_and_joint(self):
+        self.board.pwm_servo_read_position.side_effect = RuntimeError("serial port disconnected")
+        with self.assertLogs("command_server", level="DEBUG") as logs:
+            self.assertEqual(self.request(path="/state", method="GET")[0], 503)
+        output = "\n".join(logs.output)
+        self.assertIn("PWM read started joint=J1 servo_id=1", output)
+        self.assertIn("RuntimeError: serial port disconnected", output)
+        self.assertIn("Could not read controller position for J1", output)
+
+    def test_response_id_correlates_http_logs_and_controller_thread(self):
+        connection = http.client.HTTPConnection(*self.server.server_address, timeout=5)
+        try:
+            with self.assertLogs("command_server", level="DEBUG") as logs:
+                connection.request("GET", "/state")
+                response = connection.getresponse()
+                request_id = response.getheader("X-Request-ID")
+                response.read()
+            self.assertEqual(response.status, 200)
+            self.assertRegex(request_id, r"^[a-f0-9]{12}$")
+            self.assertTrue(any("request_id=" + request_id in record.getMessage()
+                                for record in logs.records))
+            self.assertTrue(any(record.threadName == "robot-" + request_id
+                                and record.getMessage() == "State read started"
+                                for record in logs.records))
+        finally:
+            connection.close()
+
+    def test_responses_explicitly_disable_connection_reuse(self):
+        # The handler serves one request per connection (HTTP/1.0). Clients
+        # must not pool the acknowledged command socket for immediate readback.
+        for method, path, body, expected in (
+            ("POST", "/joints/J5/step", '{"direction":"increase"}', 204),
+            ("GET", "/state", None, 200),
+            ("GET", "/unknown", None, 404),
+        ):
+            with self.subTest(status=expected):
+                connection = http.client.HTTPConnection(*self.server.server_address, timeout=5)
+                try:
+                    connection.request(method, path, body)
+                    response = connection.getresponse()
+                    response.read()
+                    self.assertEqual(response.status, expected)
+                    self.assertEqual(response.getheader("Connection"), "close")
+                finally:
+                    connection.close()
+
     def test_state_xyz_uses_fresh_pwm_on_each_request(self):
         self.ik.read_position.side_effect = lambda pulses: {"x": pulses[6], "y": 6.0, "z": 18.0}
         self.request(path="/state", method="GET")
