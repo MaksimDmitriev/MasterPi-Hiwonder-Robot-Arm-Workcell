@@ -200,6 +200,13 @@ step or angle batch. An already-started SDK write cannot be cancelled: after a m
 or failure, query state before retrying, since another relative step could cause
 additional movement. Restart the server if the SDK remains blocked indefinitely.
 
+## Test requests with curl on macOS
+
+See [the curl testing guide](docs/API-CURL.md) for every robot endpoint,
+successful responses, validation errors, and steps to reproduce each failure
+code. It includes a local fake-controller launcher so you can test limits,
+timeouts, and SDK failures on your Mac without moving the physical arm.
+
 ## Validation
 
 Run hardware-free HTTP and controller tests:
