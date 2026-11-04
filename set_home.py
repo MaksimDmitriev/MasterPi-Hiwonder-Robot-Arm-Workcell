@@ -1,10 +1,14 @@
+import sys
 import time
 
 from command_server import MOVE_DURATION_SECONDS
-from serial_ownership import open_board
+
+sys.path.insert(0, "/home/pi/MasterPi/masterpi_sdk/common_sdk")
 
 if __name__ == "__main__":
-    board = open_board()
+    from common.ros_robot_controller_sdk import Board
+
+    board = Board()
     # Moves the arm to these servo positions.
     board.pwm_servo_set_position(
         MOVE_DURATION_SECONDS,
