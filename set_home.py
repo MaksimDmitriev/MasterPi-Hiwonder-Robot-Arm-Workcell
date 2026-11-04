@@ -1,17 +1,17 @@
-import argparse
+import sys
+import time
 
-from command_server import APIError, RemoteController
-from rpc_client import MasterPiRPCClient
+from command_server import MOVE_DURATION_SECONDS
+
+sys.path.insert(0, "/home/pi/MasterPi/masterpi_sdk/common_sdk")
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Move to the saved home pose through MasterPi RPC")
-    parser.add_argument("--rpc-port", type=int, default=9030)
-    args = parser.parse_args()
-    controller = RemoteController(MasterPiRPCClient(port=args.rpc_port))
-    # Same PWM targets as before: 2500, 1336, 2460, 1529, 1480.
-    try:
-        controller.execute(lambda: controller.set_angles({
-            "J1": 90, "J3": -14.76, "J4": 86.4, "J5": 2.61, "J6": -1.8,
-        }), may_move=True)
-    except APIError as exc:
-        parser.error(str(exc))
+    from common.ros_robot_controller_sdk import Board
+
+    board = Board()
+    # Moves the arm to these servo positions.
+    board.pwm_servo_set_position(
+        MOVE_DURATION_SECONDS,
+        [[1, 2500], [3, 1336], [4, 2460], [5, 1529], [6, 1480]],
+    )
+    time.sleep(MOVE_DURATION_SECONDS)

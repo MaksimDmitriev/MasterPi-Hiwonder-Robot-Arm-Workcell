@@ -1,40 +1,10 @@
 # Robot HTTP API
 
-The phone-facing HTTP server sends its movement and state requests to the existing
-MasterPi process through JSON-RPC on `127.0.0.1:9030`. MasterPi performs the hardware
-operations using its existing `Board` and UART receiver. The HTTP process and
-`set_home.py` do not construct a Board or open `/dev/ttyAMA0`.
-
-Deploy `command_server.py`, `rpc_client.py`, `workcell_rpc.py`,
-`robot_kinematics.py`, and `set_home.py` together.
-MasterPi needs its installed SDK, reception enabled, and the RPC extension below.
-No additional Python packages are needed beyond the existing MasterPi environment.
-Starting the HTTP server or registering the RPC extension does not move the arm.
-
-## Why PWM is retained with RPC
-
-The user's arm servos are labelled **LDX-218**. Hiwonder specifies their control
-method as PWM with 500–2500-microsecond pulses:
-[LDX-218 specifications](https://www.hiwonder.com/products/ldx-218).
-These servos do not provide the bus-servo communication interface. Calling
-`bus_servo_set_position()` targets the controller's bus-servo interface; it does
-not generate the PWM output required by these motors. Changing numeric ranges
-or rewriting the server cannot add bus-protocol support to the servo hardware.
-
-PWM and bus servos can both move robot joints, but use different hardware
-interfaces. A PWM channel number and a bus-servo ID are separate addresses.
-`pwm_servo_read_position()` returns a controller pulse-width value; the app derives
-an angle from it. It is not an independent measurement of the physical shaft angle.
-The existing `GetBusServosPulse` RPC calls `bus_servo_read_position()` and cannot
-substitute for PWM readback. See the separate PWM/bus API sections in
-[Hiwonder's expansion-board API post](https://forum.hiwonder.com.cn/t/uhandpi-5-api/817).
-
-The serial contention problem is a separate software issue: the original HTTP
-server and MasterPi both enabled independent readers of the same UART byte stream.
-Ordinary Python Board objects belong to their creating process. This implementation
-routes the project's controller access through MasterPi instead of creating another
-receiver. RPC is communication between programs; it can request PWM operations
-without changing the installed servo hardware or the app's angle convention.
+Copy `command_server.py` and `set_home.py` into the same directory on the robot.
+The server uses the installed SDK at
+`/home/pi/MasterPi/masterpi_sdk/common_sdk` and needs no additional Python packages.
+The SDK must support `pwm_servo_read_position`; startup enables reception for readback.
+Starting the server does not move the arm.
 
 Sync from this project directory:
 
@@ -65,143 +35,7 @@ Password:
 raspberrypi
 ```
 
-## Install PWM readback in the system RPC API
-
-The vendor file to edit is **`/home/pi/MasterPi/rpc_server.py`**, outside this
-repository. A reference copy is included in `robot/rpc_server.py`.
-Before editing the vendor file on the robot, make a backup:
-
-```sh
-cp /home/pi/MasterPi/rpc_server.py /home/pi/MasterPi/rpc_server.py.workcell-rpc.bak
-```
-
-Keep any existing backup; choose another backup filename if that one already exists.
-In `rpc_server.py`, paste this inside `set_board()`, immediately after `avoidance.AK = AK`:
-
-```python
-    sys.path.insert(0, '/home/pi/masterPi-Hiwonder-Robot-Arm-Workcell')
-    from workcell_rpc import WorkcellRPC
-
-    names = ("GetPWMServoPosition", "WorkcellRequest")
-    existing = []
-    for name in names:
-        try:
-            existing.append(dispatcher[name])
-        except KeyError:
-            existing.append(None)
-
-    if any(method is not None for method in existing):
-        service = getattr(existing[0], "__self__", None)
-        if not (
-            isinstance(service, WorkcellRPC)
-            and service.controller.board is board
-            and existing[0] == service.get_pwm_servo_position
-            and existing[1] == service.request
-        ):
-            raise ValueError(
-                "Workcell RPC method names are already registered "
-                "by another service"
-            )
-    else:
-        service = WorkcellRPC(board)
-
-        logging.getLogger("workcell_rpc").setLevel(logging.INFO)
-        logging.getLogger("command_server").setLevel(logging.INFO)
-
-        dispatcher["GetPWMServoPosition"] = service.get_pwm_servo_position
-        dispatcher["WorkcellRequest"] = service.request
-```
-
-Keep the existing `color_detect.initMove()` and `board.set_buzzer(...)` lines after
-this block. `sys` and `logging` are already imported by the vendor file.
-Use the actual deployed project directory if it differs. `board` is the object
-MasterPi already assigns to the vendor RPC module. The supplied MasterPi calls
-`set_board()` twice; registration is idempotent and retains one controller and lock.
-If you edit the repository's `robot/rpc_server.py` copy, copy the edited file to
-`/home/pi/MasterPi/rpc_server.py` on the robot after preserving its original backup.
-`workcell_rpc.py` contains the readback implementation and the methods registered
-on the existing RPC dispatcher:
-
-| RPC method | Behavior |
-| --- | --- |
-| `GetPWMServoPosition(servo_id)` | Fresh PWM readback for one of channels 1, 3, 4, 5, 6 through `board.pwm_servo_read_position()`. Returns the servo ID and pulse value. |
-| `WorkcellRequest(operation, payload)` | Runs the complete state, joint step, joint angle, or XYZ operation using the same Board, controller lock, and five-second timeout. |
-
-The project routes movements through `WorkcellRequest` too. This preserves the
-existing raw PWM conversion, calibration/FK/IK behavior, batch dispatch, movement
-duration, and busy/timeout handling. The vendor's `SetPWMServo` uses a reversed
-angle mapping and applies deviation offsets; forwarding the app's existing angle
-values to it directly would change movement behavior. Existing vendor methods
-remain registered for the vendor applications.
-
-Deploy the project modules before restarting MasterPi so it can import `WorkcellRPC`.
-Use `sudo` for editing or copying the vendor file if required by its permissions.
-For detailed controller logs, change both `logging.INFO` values in the pasted block
-to `logging.DEBUG`, then restart MasterPi.
-
-External changes required for this RPC implementation:
-
-| Robot file/configuration outside the project | Required change |
-| --- | --- |
-| `/home/pi/MasterPi/rpc_server.py` | Register the extension inside `set_board()` using the block above. |
-| `/home/pi/MasterPi/rpc_server.py.workcell-rpc.bak` | Manually preserve the original vendor RPC file before editing. |
-| `/home/pi/MasterPi/MasterPi.py` | No new HTTP startup hook. If the earlier hook experiment was installed, restore its original backup before using this separate HTTP process. |
-| `/home/pi/MasterPi/masterpi_sdk/common_sdk/common/ros_robot_controller_sdk.py` | Keep the installed SDK unchanged; MasterPi already enables reception. |
-| MasterPi service/supervisor configuration | Keep the existing launcher; restart its existing service to load the RPC registration. |
-
-Find the actual MasterPi launcher before restarting it; the unit name has not been
-assumed or verified:
-
-```sh
-ps -eo pid,args | grep '[M]asterPi.py'
-# Replace PID with the PID shown above:
-sudo systemctl status PID --no-pager -l
-# If systemd owns the process, use the actual unit shown above:
-sudo systemctl restart YOUR_MASTERPI_UNIT
-```
-
-Use the equivalent restart action if another supervisor manages MasterPi. Restarting
-MasterPi repeats its normal vendor initialization, including startup servo
-positioning; the RPC extension adds no movement at registration.
-
-Test the new readback RPC locally on the robot before starting the HTTP server:
-
-```sh
-curl --noproxy '*' --max-time 7 http://127.0.0.1:9030/ \
-  -H 'Content-Type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"GetPWMServoPosition","params":{"servo_id":6}}'
-```
-
-Example success, with an illustrative pulse value:
-
-```json
-{"jsonrpc":"2.0","id":1,"result":{"status":200,"payload":{"servo_id":6,"pulse":1500}}}
-```
-
-The new RPC methods return a `status`/`payload` result: readback/state succeeds
-with 200, movements with 204 and a null payload, and failures with an error payload.
-The HTTP gateway maps that status to the unchanged public HTTP API. JSON-RPC
-`-32601` means the extension is not installed/loaded; the gateway reports an
-actionable HTTP 503. A failed or invalid RPC never falls back to a direct UART
-connection and movements are not automatically retried.
-
-All project operations execute in MasterPi's worker with the existing nonblocking
-controller lock. A timed-out SDK worker retains the lock until it finishes; later
-operations, including XYZ moves, receive busy errors. The gateway sends an absolute
-deadline based on the shared Pi's monotonic clock. Expired requests are rejected
-before execution even if they waited behind another RPC request. Both programs
-must run on the same Pi; the gateway connects only to loopback. The gateway allows
-an extra half-second to receive the RPC timeout response, below the phone's
-ten-second timeout.
-
-Use one arm-control interface at a time. Vendor actions/autonomous modes can still
-issue competing movement targets; the project's lock serializes its RPC operations
-and does not arbitrate control with all vendor applications. Their existing Board
-and servo-read lock are shared with the extension.
-
-## Run the phone-facing HTTP server
-
-Keep the integrated MasterPi service running, then start this separate process:
+Run on the robot:
 
 ```sh
 cd ~/masterPi-Hiwonder-Robot-Arm-Workcell
@@ -210,38 +44,7 @@ python3 command_server.py
 
 Use `--host 127.0.0.1` for robot-local access or `--port 8001` to change the port.
 The default is `0.0.0.0:8000`, with no authentication; use a trusted local network.
-Use `--rpc-port 9031` if the existing MasterPi RPC listener was configured on another
-port. Stop the HTTP server with Ctrl+C; MasterPi remains available. `set_home.py`
-now sends the saved home pose through RPC too and accepts the same `--rpc-port` option.
-After changing project modules used by the RPC extension, restart MasterPi as well
-as the HTTP gateway: the existing MasterPi process keeps imported Python modules
-in memory until it restarts.
-
-Verify ownership after starting HTTP:
-
-```sh
-sudo fuser -v /dev/ttyAMA0
-curl --noproxy '*' --max-time 10 http://127.0.0.1:8000/state
-```
-
-The HTTP server should not appear as an additional UART user. Verify the RPC
-registration, state response, and real movement/readback on the physical robot;
-offline tests do not verify the installed hardware or service configuration.
-
-## Undo the RPC integration
-
-Stop the project's HTTP server, restore the vendor RPC backup, then restart the
-same existing MasterPi service:
-
-```sh
-cp /home/pi/MasterPi/rpc_server.py.workcell-rpc.bak /home/pi/MasterPi/rpc_server.py
-```
-
-Use your chosen backup filename if it differs, and `sudo cp` if required by file
-permissions. Keep the original backup for future comparisons. Git commit/revert
-changes only this repository, not the vendor files on the robot. Restore vendor
-changes separately when comparing implementations. The former HTTP-in-MasterPi
-implementation is preserved in commit `b23530c` and reverted by `e498f1f`.
+Stop with Ctrl+C. Running `set_home.py` separately still commands the saved home pose.
 
 ## Debugging failed readback
 
@@ -254,13 +57,8 @@ python3 -u command_server.py --log-level DEBUG 2>&1 | tee readback-debug.log
 
 Stop the existing server before starting this command, so port 8000 belongs to
 the process whose logs you are watching. Deploy the updated `command_server.py`
-alongside the other project modules first. INFO logs are enabled by default.
-The HTTP process logs RPC requests and transport failures. SDK reads, movement,
-FK/IK, controller timeouts, and raw PWM/XYZ DEBUG details are logged by the MasterPi
-process. Capture that service's journal/output as well; choose its RPC extension
-log level by changing both `logging.INFO` values in the manual registration block
-to `logging.DEBUG` and restarting MasterPi. Both sides use the same HTTP `request_id` to correlate
-the gateway with the `robot-<request_id>` controller worker in MasterPi.
+alongside `robot_kinematics.py` first. INFO logs are enabled by default; DEBUG
+also records raw SDK result values/types and calculated XYZ.
 
 Test readback without sending a movement command, first on the robot:
 
@@ -513,7 +311,7 @@ does not specify independent bounds for these coordinates; the SDK determines
 reachability. A target with no IK solution returns HTTP 422 and an `error` message.
 Invalid payloads return 400, and an unavailable IK SDK returns 503.
 
-The MasterPi RPC worker lazily loads `kinematics.arm_move_ik.ArmIK` from
+The server lazily loads `kinematics.arm_move_ik.ArmIK` from
 `/home/pi/MasterPi/masterpi_sdk/kinematics_sdk` and binds it to the same Board
 instance used for PWM commands and state reads. Deploy `robot_kinematics.py` beside `command_server.py` and install the MasterPi
 kinematics SDK on the robot. Starting the server does not issue an IK movement.

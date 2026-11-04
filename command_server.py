@@ -11,7 +11,6 @@ import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from robot_kinematics import ArmCoordinate, UnreachableCoordinateError
-from rpc_client import MasterPiRPCClient, RPCTransportError
 
 
 MOVE_DURATION_SECONDS = 3.0
@@ -28,32 +27,6 @@ class APIError(Exception):
     def __init__(self, status, message):
         super().__init__(message)
         self.status = status
-
-
-def validate_step(payload):
-    if payload not in ({"direction": "increase"}, {"direction": "decrease"}):
-        raise APIError(400, 'Expected {"direction":"increase"} or {"direction":"decrease"}')
-
-
-def validate_angles(payload):
-    if not isinstance(payload, dict) or not payload or not set(payload) <= set(JOINTS):
-        raise APIError(400, "Expected a nonempty map of J1, J3, J4, J5, J6 to angles")
-    for joint, angle in payload.items():
-        if type(angle) not in (int, float) or not -90 <= angle <= 90 or not math.isfinite(angle):
-            raise APIError(400, joint + " angle must be a finite number from -90 to 90")
-
-
-def validate_coordinate(payload):
-    if not isinstance(payload, dict) or set(payload) != {"x", "y", "z"}:
-        raise APIError(400, 'Expected {"x": number, "y": number, "z": number}')
-    for axis in ("x", "y", "z"):
-        value = payload[axis]
-        try:
-            valid = type(value) in (int, float) and math.isfinite(value)
-        except OverflowError:
-            valid = False
-        if not valid:
-            raise APIError(400, axis + " must be a finite number")
 
 
 def create_kinematics(board):
@@ -82,20 +55,13 @@ class RobotController:
         self.kinematics_factory = kinematics_factory or create_kinematics
         self.kinematics = None
 
-    def execute(self, operation, may_move=False, request_id="local", deadline=None):
-        # Both RPC processes run on the same Pi and share its monotonic clock.
-        # Reject expired requests even if they waited in the RPC server's queue.
-        operation_deadline = time.monotonic() + self.timeout
-        if deadline is not None:
-            operation_deadline = min(operation_deadline, deadline)
-        if operation_deadline <= time.monotonic():
-            raise APIError(503, "Controller request expired before dispatch")
+    def execute(self, operation, may_move=False, request_id="local"):
         # A stalled SDK call retains this lock. Never queue a movement that could
         # execute later after its HTTP request has already failed.
         if not self.lock.acquire(blocking=False):
             LOGGER.warning("Controller busy request_id=%s may_move=%s", request_id, may_move)
             raise APIError(503, "Controller is busy with a previous request")
-        self.deadline = operation_deadline
+        self.deadline = time.monotonic() + self.timeout
         done = threading.Event()
         result = {}
 
@@ -113,7 +79,7 @@ class RobotController:
                 done.set()
 
         threading.Thread(target=work, daemon=True, name="robot-" + request_id).start()
-        if not done.wait(max(0, self.deadline - time.monotonic())):
+        if not done.wait(self.timeout):
             LOGGER.error("Controller timeout request_id=%s timeout_seconds=%s may_move=%s; "
                          "worker retains lock until SDK call finishes",
                          request_id, self.timeout, may_move)
@@ -217,67 +183,9 @@ class RobotController:
             raise APIError(422, "End effector coordinate is unreachable") from exc
 
 
-class RemoteController:
-    """Send complete operations to the existing MasterPi process over loopback."""
 
-    def __init__(self, client=None, timeout=CONTROLLER_TIMEOUT_SECONDS):
-        self.client = client or MasterPiRPCClient()
-        self.timeout = timeout
-        self.deadline = 0
-        self.request_id = "local"
-
-    def execute(self, operation, may_move=False, request_id="local"):
-        self.deadline = time.monotonic() + self.timeout
-        self.request_id = request_id
-        try:
-            return operation()
-        except RPCTransportError as exc:
-            message = "MasterPi RPC unavailable or invalid: " + str(exc)
-            if may_move:
-                message += "; movement may have been sent. Read state before retrying"
-            raise APIError(503, message) from exc
-
-    def request(self, operation, payload=None, expected_status=204):
-        remaining = self.deadline - time.monotonic()
-        if remaining <= 0:
-            raise APIError(503, "Controller request expired before RPC dispatch")
-        result = self.client.call("WorkcellRequest", {
-            "operation": operation, "payload": payload,
-            "deadline": self.deadline, "request_id": self.request_id,
-        }, timeout=remaining + 0.5)
-        if (not isinstance(result, dict) or set(result) != {"status", "payload"}
-                or type(result["status"]) is not int):
-            raise RPCTransportError("Invalid WorkcellRequest result")
-        status, body = result["status"], result["payload"]
-        if status in (400, 409, 422, 500, 503) and isinstance(body, dict) and isinstance(body.get("error"), str):
-            raise APIError(status, body["error"])
-        if status != expected_status:
-            raise RPCTransportError("Unexpected WorkcellRequest status: " + str(status))
-        if expected_status == 204 and body is not None:
-            raise RPCTransportError("Movement RPC returned an unexpected body")
-        if expected_status == 200 and (not isinstance(body, dict)
-                                      or set(body) != {"joints", "end_effector_position"}):
-            raise RPCTransportError("State RPC returned an invalid state")
-        return body
-
-    def state(self):
-        return self.request("state", expected_status=200)
-
-    def step(self, joint, direction):
-        return self.request("step", {"joint": joint, "direction": direction})
-
-    def set_angles(self, angles):
-        return self.request("angles", angles)
-
-    def set_end_effector_position(self, coordinate):
-        return self.request("position", coordinate)
-
-
-
-def make_handler(board=None, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematics_factory=None,
-                 controller=None):
-    if controller is None:
-        controller = RobotController(board, controller_timeout, kinematics_factory)
+def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematics_factory=None):
+    controller = RobotController(board, controller_timeout, kinematics_factory)
 
     class CommandHandler(BaseHTTPRequestHandler):
         timeout = 5
@@ -392,12 +300,27 @@ def make_handler(board=None, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kine
                 return
             try:
                 payload = self.read_body()
-                if is_step:
-                    validate_step(payload)
+                if is_step and payload not in ({"direction": "increase"}, {"direction": "decrease"}):
+                    raise APIError(400, 'Expected {"direction":"increase"} or {"direction":"decrease"}')
                 if is_angles:
-                    validate_angles(payload)
+                    if not isinstance(payload, dict) or not payload or not set(payload) <= set(JOINTS):
+                        raise APIError(400, "Expected a nonempty map of J1, J3, J4, J5, J6 to angles")
+                    for joint, angle in payload.items():
+                        if type(angle) not in (int, float) or not -90 <= angle <= 90:
+                            raise APIError(400, joint + " angle must be a finite number from -90 to 90")
+                        if not math.isfinite(angle):
+                            raise APIError(400, joint + " angle must be a finite number from -90 to 90")
                 if is_position:
-                    validate_coordinate(payload)
+                    if not isinstance(payload, dict) or set(payload) != {"x", "y", "z"}:
+                        raise APIError(400, 'Expected {"x": number, "y": number, "z": number}')
+                    for axis in ("x", "y", "z"):
+                        value = payload[axis]
+                        try:
+                            valid = type(value) in (int, float) and math.isfinite(value)
+                        except OverflowError:
+                            valid = False
+                        if not valid:
+                            raise APIError(400, axis + " must be a finite number")
             except APIError as exc:
                 self.respond(exc.status, {"error": str(exc)})
                 return
@@ -417,17 +340,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--rpc-port", type=int, default=9030,
-                        help="MasterPi RPC port on this Pi (127.0.0.1)")
     parser.add_argument("--log-level", choices=("DEBUG", "INFO", "WARNING", "ERROR"), default="INFO")
     args = parser.parse_args()
     logging.basicConfig(level=args.log_level,
                         format="%(asctime)s %(levelname)s [%(threadName)s] %(message)s")
 
-    controller = RemoteController(MasterPiRPCClient(port=args.rpc_port))
-    LOGGER.info("MasterPi RPC backend configured address=127.0.0.1:%s; controller_timeout_seconds=%s",
-                args.rpc_port, CONTROLLER_TIMEOUT_SECONDS)
-    with HTTPServer((args.host, args.port), make_handler(controller=controller)) as server:
+    sys.path.insert(0, "/home/pi/MasterPi/masterpi_sdk/common_sdk")
+    from common.ros_robot_controller_sdk import Board
+
+    board = Board()
+    if not callable(getattr(board, "pwm_servo_read_position", None)):
+        parser.error("Installed Board SDK does not support pwm_servo_read_position")
+    board.enable_reception()
+    LOGGER.info("Controller reception enabled; controller_timeout_seconds=%s", CONTROLLER_TIMEOUT_SECONDS)
+    # HTTP requests and all SDK reads/movements execute serially.
+    with HTTPServer((args.host, args.port), make_handler(board)) as server:
         print("Listening on http://{}:{} (Ctrl+C to stop)".format(
             *server.server_address), flush=True)
         try:
