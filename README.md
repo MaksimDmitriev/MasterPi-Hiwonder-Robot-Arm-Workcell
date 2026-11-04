@@ -1,10 +1,19 @@
 # Robot HTTP API
 
-Copy `command_server.py` and `set_home.py` into the same directory on the robot.
+Deploy this project directory to the robot, including `command_server.py`,
+`robot_kinematics.py`, `serial_ownership.py`, and `install_masterpi_http.py`.
 The server uses the installed SDK at
 `/home/pi/MasterPi/masterpi_sdk/common_sdk` and needs no additional Python packages.
 The SDK must support `pwm_servo_read_position`; startup enables reception for readback.
-Starting the server does not move the arm.
+The HTTP server itself does not move the arm at startup.
+
+If the stock `MasterPi.py` service is running, use the shared-Board integration
+below. Opening another SDK `Board()` in a separate HTTP process lets two receiver
+threads compete for `/dev/ttyAMA0`; the SDK can report a serial read exception
+and leave PWM reads blocked. The integration runs HTTP in the existing MasterPi
+process with its existing Board and receiver, keeping the stock RPC, camera,
+and battery monitoring available. It does not forward through the vendor RPC
+methods, whose angle mapping and bus-servo readback differ from this PWM API.
 
 Sync from this project directory:
 
@@ -35,7 +44,149 @@ Password:
 raspberrypi
 ```
 
-Run on the robot:
+## Keep MasterPi running with shared-Board HTTP
+
+### Changes outside this repository
+
+The hook implementation changes the installed vendor program on the robot.
+These files live outside this project checkout:
+
+| Robot file or configuration | Required action for the hook implementation |
+| --- | --- |
+| `/home/pi/MasterPi/MasterPi.py` | Insert the HTTP startup hook inside `startTruckPi()`, immediately after `Running.cam = cam` and before the main `while True` loop. The installer performs this edit. |
+| `/home/pi/MasterPi/MasterPi.py.workcell-http.bak` | The installer creates this backup of the original vendor file before applying the hook. Keep it for rollback. |
+| `/home/pi/MasterPi/rpc_server.py` | No edit required. Existing vendor RPC remains available; the HTTP handler uses the existing Board directly. |
+| `/home/pi/MasterPi/masterpi_sdk/common_sdk/common/ros_robot_controller_sdk.py` | No edit required. Keep the installed SDK's constructor and receiver implementation. |
+| Existing MasterPi service/supervisor configuration | No configuration edit required. Restart the existing service after installing or removing the hook. Identify its actual launcher using the commands below. |
+
+With the project deployed at `/home/pi/masterPi-Hiwonder-Robot-Arm-Workcell`, the
+inserted code is:
+
+```python
+    Running.cam = cam
+
+    # BEGIN workcell shared-Board HTTP
+    sys.path.insert(0, '/home/pi/masterPi-Hiwonder-Robot-Arm-Workcell')
+    from command_server import start_http_server as _start_workcell_http
+    _workcell_http_server = _start_workcell_http(
+        board, host='0.0.0.0', port=8000, log_level='INFO',
+    )
+    # END workcell shared-Board HTTP
+
+    while True:
+        # Existing MasterPi main loop continues here.
+        ...
+```
+
+Only the marked block is added. Keep MasterPi's existing `board = Board()` and
+`board.enable_reception()` calls. The hook passes that same object to the HTTP
+handler and does not create another Board. The installer records the actual
+project path and selected host, port, and log level; the values above show the
+default deployment.
+
+### Install and verify the hook
+
+Run these commands on the robot after deploying the project. First preview the
+hook against the installed vendor file:
+
+```sh
+cd ~/masterPi-Hiwonder-Robot-Arm-Workcell
+python3 install_masterpi_http.py
+```
+
+The installer checks the structure of `/home/pi/MasterPi/MasterPi.py` and inserts
+the hook after `Running.cam = cam`, before its main loop. This layout was checked
+against the vendor file supplied from the robot. An unsupported layout is rejected
+for inspection. The default command only displays the diff.
+
+Apply the hook:
+
+```sh
+python3 install_masterpi_http.py --apply
+```
+
+If the vendor file requires elevated write permissions, run that installer command
+with `sudo`. It preserves a backup at
+`/home/pi/MasterPi/MasterPi.py.workcell-http.bak`. Repeating installation with the
+same configuration does nothing; changing an existing hook or overwriting an
+existing backup requires review. The SDK and `rpc_server.py` are left as installed.
+
+Restart the **existing** MasterPi service once to load the hook. Find its actual
+launcher first; do not assume a systemd unit name:
+
+```sh
+ps -eo pid,args | grep '[M]asterPi.py'
+# Replace PID below with the PID from that output:
+sudo systemctl status PID --no-pager -l
+# If systemd owns it, use the unit shown above:
+sudo systemctl restart YOUR_MASTERPI_UNIT
+```
+
+If it is managed by a different supervisor, restart that existing service instead.
+Restarting MasterPi also repeats its normal initialization, which includes the
+vendor's startup servo positioning. The HTTP hook adds no startup movements.
+The installer does not stop or restart services itself.
+
+After restart, test fresh readback:
+
+```sh
+curl --noproxy '*' --max-time 10 http://127.0.0.1:8000/state
+sudo fuser -v /dev/ttyAMA0
+```
+
+HTTP is now served by the MasterPi process; there should be no additional
+`command_server.py` process using the UART. Do not start `python3 command_server.py`
+alongside this mode. A bind failure on port 8000 is raised during MasterPi startup,
+so stop any old standalone HTTP process before restarting the integrated service.
+
+Use one arm-control interface at a time: vendor RPC or autonomous modes can still
+issue competing movement targets. Sharing the receiver solves serial contention;
+it does not arbitrate control between those applications. The SDK's existing
+servo-read lock is shared because both interfaces use the same Board.
+
+The default listener remains `0.0.0.0:8000`, with INFO logs from `command_server`.
+To choose another host, port, or log level before the first installation, pass
+`--host`, `--port`, or `--log-level` to the installer. For DEBUG logs, include
+`--log-level DEBUG` in both preview and apply commands. The project path is saved
+in the hook, so keep the deployed directory at that location.
+
+To undo the integration, restore the backup and restart the same service:
+
+```sh
+cp /home/pi/MasterPi/MasterPi.py.workcell-http.bak /home/pi/MasterPi/MasterPi.py
+```
+
+Use `sudo cp` if required by the installed file's permissions. The backup is kept.
+MasterPi's own startup and hardware still require live verification on the robot.
+
+### Switching between the hook and RPC experiments
+
+Git commits and `git revert` affect this repository only. They do not undo edits
+to the installed `/home/pi/MasterPi/MasterPi.py`, its backup, or any vendor RPC/SDK
+files changed during an experiment.
+
+If the hook has been installed, restore the original `MasterPi.py` from its backup
+and restart the existing MasterPi service **before deploying a repository version
+without `start_http_server`**. Otherwise, the remaining vendor hook will try to
+import a function that the reverted project no longer provides. If the hook has
+never been installed, no vendor rollback is needed.
+
+The hook implementation can be preserved as a commit followed by a revert commit
+while testing RPC. To restore it later, revert that revert commit:
+
+```sh
+git revert REVERT_COMMIT_SHA
+```
+
+Review any conflicts with subsequent RPC work, redeploy the restored project, and
+then preview/apply the hook again using the installation steps above. Reinstalling
+after restoring the original vendor file requires reviewing the retained backup
+first, because the installer refuses to overwrite it. Changes made outside the
+repository for the RPC experiment must be reviewed separately.
+
+## Standalone HTTP mode
+
+Use this mode when the vendor service and any other UART users are stopped:
 
 ```sh
 cd ~/masterPi-Hiwonder-Robot-Arm-Workcell
@@ -44,11 +195,21 @@ python3 command_server.py
 
 Use `--host 127.0.0.1` for robot-local access or `--port 8001` to change the port.
 The default is `0.0.0.0:8000`, with no authentication; use a trusted local network.
-Stop with Ctrl+C. Running `set_home.py` separately still commands the saved home pose.
+Stop with Ctrl+C. Standalone startup checks accessible Linux `/proc` descriptors
+before constructing a Board and reports existing owners, such as
+`MasterPi.py (PID 733)`, instead of knowingly opening a second connection. This
+is a startup check, not a kernel lock: it cannot inspect protected descriptors
+belonging to other users or stop another program opening the UART later. Use
+`sudo fuser -v /dev/ttyAMA0` when checking all users.
+
+Running `set_home.py` separately still commands the saved home pose and now uses
+the same ownership check. While MasterPi owns the UART, use the existing HTTP
+angle endpoint instead of opening a second Board with that script.
 
 ## Debugging failed readback
 
-Run the updated server on the robot with detailed logs captured to a file:
+For shared-Board mode, install with `--log-level DEBUG` and capture the existing
+MasterPi service's journal/output. For standalone mode, run with detailed logs:
 
 ```sh
 cd ~/masterPi-Hiwonder-Robot-Arm-Workcell

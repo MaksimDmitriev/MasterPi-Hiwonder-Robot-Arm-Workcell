@@ -11,6 +11,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from robot_kinematics import ArmCoordinate, UnreachableCoordinateError
+from serial_ownership import open_board
 
 
 MOVE_DURATION_SECONDS = 3.0
@@ -336,6 +337,32 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
     return CommandHandler
 
 
+def start_http_server(board, host="0.0.0.0", port=8000, log_level="INFO",
+                      controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematics_factory=None):
+    """Start HTTP inside MasterPi using its existing, reception-enabled Board.
+
+    The caller owns the Board and its receiver. Binding happens synchronously
+    so a port collision is reported to the startup caller, not a lost thread.
+    The returned HTTPServer can be stopped with shutdown() and server_close().
+    """
+    if not callable(getattr(board, "pwm_servo_read_position", None)):
+        raise ValueError("Installed Board SDK does not support pwm_servo_read_position")
+    if getattr(board, "enable_recv", False) is not True:
+        raise ValueError("Enable Board reception before starting shared HTTP")
+    LOGGER.setLevel(log_level)
+    handler = make_handler(board, controller_timeout, kinematics_factory)
+    server = HTTPServer((host, port), handler)
+    thread = threading.Thread(target=server.serve_forever, name="workcell-http", daemon=True)
+    try:
+        thread.start()
+    except Exception:
+        server.server_close()
+        raise
+    LOGGER.info("Shared HTTP listener started address=%s:%s; reusing MasterPi Board; "
+                "controller_timeout_seconds=%s", *server.server_address, controller_timeout)
+    return server
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="0.0.0.0")
@@ -345,10 +372,10 @@ def main():
     logging.basicConfig(level=args.log_level,
                         format="%(asctime)s %(levelname)s [%(threadName)s] %(message)s")
 
-    sys.path.insert(0, "/home/pi/MasterPi/masterpi_sdk/common_sdk")
-    from common.ros_robot_controller_sdk import Board
-
-    board = Board()
+    try:
+        board = open_board()
+    except (OSError, RuntimeError, ImportError) as exc:
+        parser.error(str(exc))
     if not callable(getattr(board, "pwm_servo_read_position", None)):
         parser.error("Installed Board SDK does not support pwm_servo_read_position")
     board.enable_reception()
