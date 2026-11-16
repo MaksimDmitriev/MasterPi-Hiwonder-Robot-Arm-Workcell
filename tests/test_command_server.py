@@ -47,6 +47,14 @@ class CommandServerTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_auto_placeholder_returns_501_without_controller_access(self):
+        self.assertEqual(self.request(path="/auto"),
+                         (501, {"error": "Auto mode is not implemented yet"}))
+        self.assertEqual(self.board.mock_calls, [])
+        self.board.pwm_servo_set_position.assert_not_called()
+        self.kinematics_factory.assert_not_called()
+        self.sleep.assert_not_called()
+
     def test_state_xyz_uses_the_same_pwm_readings_as_joint_angles(self):
         self.request(path="/state", method="GET")
         self.ik.read_position.assert_called_once_with({3: 1336, 4: 2460, 5: 1529, 6: 1480})

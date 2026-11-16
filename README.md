@@ -250,6 +250,26 @@ reads `/state` immediately after the angle acknowledgment. Enter sends one field
 replaces every draft, including unsent edits, even if reported angles are
 unchanged. A failed read preserves drafts. The existing XYZ delay is unchanged.
 
+## POST /auto (placeholder)
+
+This route reserves the entry point for the sequence in
+[issue #4](https://github.com/MaksimDmitriev/MasterPi-Hiwonder-Robot-Arm-Workcell/issues/4).
+No request body is required:
+
+```sh
+curl --max-time 10 -i -X POST http://ROBOT_IP:8000/auto
+```
+
+It currently returns **501 Not Implemented** with a JSON body:
+
+```json
+{"error":"Auto mode is not implemented yet"}
+```
+
+The placeholder does not access the controller, move the arm, or start a
+background task. Sequence execution, progress reporting, and stop behavior
+remain to be designed. `GET /auto` is not implemented and returns 404.
+
 ## Errors and timeouts
 
 Errors return JSON with an `error` string:
@@ -261,6 +281,7 @@ Errors return JSON with an `error` string:
 - **422:** an end-effector coordinate is unreachable.
 - **503:** controller read unavailable/invalid, request timed out, or controller busy.
 - **500:** unexpected SDK/movement failure.
+- **501:** auto mode execution is not implemented (`POST /auto`).
 
 For POST commands, 400, 404, 409, and 422 are rejections before movement is
 dispatched. Mobile handles them as `RobotCommandRejectedException`, preserves the

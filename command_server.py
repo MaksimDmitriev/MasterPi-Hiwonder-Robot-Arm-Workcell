@@ -290,6 +290,10 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
                 self.respond(404, {"error": "Use GET /state"})
 
         def do_POST(self):
+            if self.path == "/auto":
+                # Issue #4: reserve the route while sequence handling is designed.
+                self.respond(501, {"error": "Auto mode is not implemented yet"})
+                return
             parts = self.path.split("/")
             is_step = (len(parts) == 4 and parts[1] == "joints"
                        and parts[2] in JOINTS and parts[3] == "step")
