@@ -29,6 +29,8 @@ Connect to the robot over SSH:
 ssh pi@192.168.149.1
 ```
 
+The robot IP address may differ on your network. Check the router console. 
+
 Password:
 
 ```text
