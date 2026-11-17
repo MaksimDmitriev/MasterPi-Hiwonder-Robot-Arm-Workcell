@@ -250,25 +250,45 @@ reads `/state` immediately after the angle acknowledgment. Enter sends one field
 replaces every draft, including unsent edits, even if reported angles are
 unchanged. A failed read preserves drafts. The existing XYZ delay is unchanged.
 
-## POST /auto (placeholder)
+## Auto mode
 
-This route reserves the entry point for the sequence in
+Auto mode runs one pick-and-place cycle using the sequence in
 [issue #4](https://github.com/MaksimDmitriev/MasterPi-Hiwonder-Robot-Arm-Workcell/issues/4).
-No request body is required:
+The arm starts at Home, transfers from position 1 to 3 and from position 2 to 4,
+then returns Home. Each step uses the same three-second movement wait and
+five-second controller deadline as an individual angle command. The full cycle
+typically takes about 50 seconds.
 
 ```sh
-curl --max-time 10 -i -X POST http://ROBOT_IP:8000/auto
+BASE_URL='http://ROBOT_IP:8000'
+curl --max-time 10 -i -X POST "$BASE_URL/auto"
+curl --max-time 10 -i "$BASE_URL/auto"
 ```
 
-It currently returns **501 Not Implemented** with a JSON body:
+`POST /auto` needs no body and returns **202 Accepted** with a run ID.
+`GET /auto` returns the current or most recent run:
 
 ```json
-{"error":"Auto mode is not implemented yet"}
+{"run_id":"7aab44cd12fe","status":"running","milestone":"placed_at_3"}
 ```
 
-The placeholder does not access the controller, move the arm, or start a
-background task. Sequence execution, progress reporting, and stop behavior
-remain to be designed. `GET /auto` is not implemented and returns 404.
+The status is `idle`, `running`, `stopping`, `completed`, `stopped`, or
+`failed`. A failed run includes an `error` with the step and stops there.
+While a run is active, additional starts and manual movement requests return
+**409 Conflict**. The latest milestone advances after each gripper action:
+`picked_from_1`, `placed_at_3`, `picked_from_2`, then `placed_at_4`.
+It is null before the first pickup. The run status changes to `completed`
+after the arm returns Home. A stopped or failed run retains its last milestone.
+
+To stop, send the run ID returned by Start:
+
+```sh
+curl --max-time 10 -i -X POST "$BASE_URL/auto/stop" \
+  -H 'Content-Type: application/json' -d '{"run_id":"7aab44cd12fe"}'
+```
+
+The current step finishes and the remaining steps are skipped, including the
+return to Home. Check `GET /auto` for the terminal status.
 
 ## Errors and timeouts
 
@@ -277,11 +297,10 @@ Errors return JSON with an `error` string:
 - **400:** malformed JSON, invalid fields/direction/angle batch, or body outside 1–4096 bytes.
 - **404:** unknown endpoint or joint, including J2.
 - **408:** request body reception timed out.
-- **409:** an outward step was requested from an existing PWM limit.
+- **409:** an outward step hit a PWM limit, Auto is already active, or an Auto stop request refers to an older run.
 - **422:** an end-effector coordinate is unreachable.
 - **503:** controller read unavailable/invalid, request timed out, or controller busy.
 - **500:** unexpected SDK/movement failure.
-- **501:** auto mode execution is not implemented (`POST /auto`).
 
 For POST commands, 400, 404, 409, and 422 are rejections before movement is
 dispatched. Mobile handles them as `RobotCommandRejectedException`, preserves the

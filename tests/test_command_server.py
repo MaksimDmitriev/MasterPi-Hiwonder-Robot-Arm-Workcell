@@ -47,13 +47,69 @@ class CommandServerTests(unittest.TestCase):
         finally:
             connection.close()
 
-    def test_auto_placeholder_returns_501_without_controller_access(self):
-        self.assertEqual(self.request(path="/auto"),
-                         (501, {"error": "Auto mode is not implemented yet"}))
-        self.assertEqual(self.board.mock_calls, [])
-        self.board.pwm_servo_set_position.assert_not_called()
-        self.kinematics_factory.assert_not_called()
-        self.sleep.assert_not_called()
+    def wait_for_auto(self, status):
+        for _ in range(100):
+            code, run = self.request(path="/auto", method="GET")
+            self.assertEqual(code, 200)
+            if run["status"] == status:
+                return run
+            threading.Event().wait(0.01)
+        self.fail(f"Expected auto status {status}, got {run}")
+
+    def test_auto_runs_the_pick_and_place_cycle_with_a_wait_after_each_move(self):
+        self.positions = dict.fromkeys(JOINTS.values(), 1500)
+        self.board.pwm_servo_read_position.side_effect = self.positions.__getitem__
+        self.board.pwm_servo_set_position.side_effect = lambda duration, positions: self.positions.update(positions)
+        milestones = []
+        self.sleep.side_effect = lambda duration: milestones.append(self.request(path="/auto", method="GET")[1]["milestone"])
+        code, accepted = self.request(path="/auto")
+        self.assertEqual((code, accepted["status"], accepted["milestone"]), (202, "running", None))
+        run = self.wait_for_auto("completed")
+        self.assertEqual((run["run_id"], run["milestone"]), (accepted["run_id"], "placed_at_4"))
+        self.assertEqual(list(dict.fromkeys(milestones)),
+                         [None, "picked_from_1", "placed_at_3", "picked_from_2", "placed_at_4"])
+        expected_moves = [
+            [[1, 2500], [3, 1336], [4, 2460], [5, 1529], [6, 1480]],
+            [[6, 2167]], [[5, 2085]], [[1, 1633]], [[5, 1529]],
+            [[6, 833]], [[5, 2085]], [[1, 2500]], [[5, 1529]],
+            [[6, 2500]], [[5, 2085]], [[1, 1633]], [[5, 1529]],
+            [[6, 500]], [[5, 2085]], [[1, 2500]], [[5, 1529], [6, 1480]],
+        ]
+        self.assertEqual(self.actions.mock_calls, [
+            action for positions in expected_moves for action in (call.move(3.0, positions), call.sleep(3.0))
+        ])
+
+    def test_stop_waits_for_the_current_step_and_rejects_competing_movement(self):
+        moving = threading.Event()
+        release = threading.Event()
+
+        def wait_for_move(duration):
+            moving.set()
+            release.wait(2)
+
+        self.sleep.side_effect = wait_for_move
+        try:
+            code, accepted = self.request(path="/auto")
+            self.assertEqual(code, 202)
+            self.assertTrue(moving.wait(1))
+            self.assertEqual(self.request(path="/auto")[0], 409)
+            self.assertEqual(self.request('{"J6":0}', "/joints/angles")[0], 409)
+            code, run = self.request(json.dumps({"run_id": accepted["run_id"]}), "/auto/stop")
+            self.assertEqual((code, run["status"]), (200, "stopping"))
+        finally:
+            release.set()
+        run = self.wait_for_auto("stopped")
+        self.assertIsNone(run["milestone"])
+        self.board.pwm_servo_set_position.assert_called_once_with(3.0, [[6, 2167]])
+
+    def test_failed_auto_step_reports_the_error_and_does_not_continue(self):
+        self.board.pwm_servo_set_position.side_effect = RuntimeError("SDK unavailable")
+        with self.assertLogs("command_server", level="ERROR"):
+            self.assertEqual(self.request(path="/auto")[0], 202)
+            run = self.wait_for_auto("failed")
+        self.assertIsNone(run["milestone"])
+        self.assertIn("Step 2 (Turn to position 1)", run["error"])
+        self.board.pwm_servo_set_position.assert_called_once()
 
     def test_state_xyz_uses_the_same_pwm_readings_as_joint_angles(self):
         self.request(path="/state", method="GET")
