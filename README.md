@@ -267,12 +267,25 @@ unchanged. A failed read preserves drafts. The existing XYZ delay is unchanged.
 
 ## Auto mode
 
-Auto mode runs one pick-and-place cycle using the sequence in
+Auto mode runs one pick-and-place cycle, originally specified in
 [issue #4](https://github.com/MaksimDmitriev/MasterPi-Hiwonder-Robot-Arm-Workcell/issues/4).
 The arm starts at Home, transfers from position 1 to 3 and from position 2 to 4,
-then returns Home. Each step uses the same three-second movement wait and
-five-second controller deadline as an individual angle command. The full cycle
-typically takes about 50 seconds.
+then returns Home. The cycle has 18 steps. Each step uses the same three-second
+movement wait and five-second controller deadline as an individual angle command,
+so the full cycle typically takes about 54 seconds.
+
+The sequence is defined in `AUTO_STEPS` in `command_server.py`. Home is
+J1 32°, J3 −14.76°, J4 86.4°, J5 2.61°, J6 −1.8°. The other steps change only
+the joints listed:
+
+| Step | Action | Angles |
+| --- | --- | --- |
+| 1 | Home | Home pose |
+| 2–5 | Turn to position 1, lower, close gripper, lift | J6 60°, J5 52.61°, J1 12°, J5 2.61° |
+| 6–9 | Turn to position 3, lower, open gripper, lift | J6 −60°, J5 52.61°, J1 32°, J5 2.61° |
+| 10–13 | Turn to position 2, lower, close gripper, lift | J6 90°, J5 52.61°, J1 12°, J5 2.61° |
+| 14–17 | Turn to position 4, lower, open gripper, lift | J6 −90°, J5 52.61°, J1 32°, J5 2.61° |
+| 18 | Return home | Home pose |
 
 ```sh
 BASE_URL='http://ROBOT_IP:8000'
@@ -280,7 +293,8 @@ curl --max-time 10 -i -X POST "$BASE_URL/auto"
 curl --max-time 10 -i "$BASE_URL/auto"
 ```
 
-`POST /auto` needs no body and returns **202 Accepted** with a run ID.
+`POST /auto` needs no body and returns **202 Accepted** with a run ID. It
+returns **503** if the controller is still busy with an earlier request.
 `GET /auto` returns the current or most recent run:
 
 ```json
@@ -303,7 +317,9 @@ curl --max-time 10 -i -X POST "$BASE_URL/auto/stop" \
 ```
 
 The current step finishes and the remaining steps are skipped, including the
-return to Home. Check `GET /auto` for the terminal status.
+return to Home. Check `GET /auto` for the terminal status. A body without a
+`run_id` returns **400**. Stopping a run that already finished returns **200**
+with its unchanged status.
 
 ## Errors and timeouts
 
