@@ -29,7 +29,20 @@ Connect to the robot over SSH:
 ssh pi@192.168.149.1
 ```
 
-The robot IP address may differ on your network. Check the router console. 
+`192.168.149.1` applies only when your computer is connected to the robot's own
+Wi-Fi hotspot. When the robot is connected to a home router, the router assigns a
+different address. To find it, log in to the robot console and read the MAC
+address of the Wi-Fi module:
+
+```sh
+cat /sys/class/net/wlan1/address
+```
+
+`wlan1` is the USB Wi-Fi adapter the robot uses.
+
+Then look up that MAC address in the router's list of connected devices to get
+the robot's IP. Use that IP in place of `192.168.149.1` (or `ROBOT_IP`) in the
+commands below.
 
 Password:
 
