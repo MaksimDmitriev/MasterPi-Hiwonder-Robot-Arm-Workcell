@@ -48,6 +48,7 @@ AUTO_STEPS = (
     AutoStep("Turn to position 4", {"J6": -90}),
     AutoStep("Lower at position 4", {"J5": 52.61}),
     AutoStep("Open gripper at position 4", {"J1": 32}, milestone="placed_at_4"),
+    AutoStep("Lift from position 4", {"J5": 2.61}),
     AutoStep("Return home", AUTO_HOME),
 )
 AUTO_ACTIVE = ("running", "stopping")
