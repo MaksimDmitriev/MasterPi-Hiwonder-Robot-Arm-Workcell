@@ -30,7 +30,7 @@ class AutoStep(NamedTuple):
     milestone: Optional[str] = None
 
 
-AUTO_HOME = {"J1": 90, "J3": -14.76, "J4": 86.4, "J5": 2.61, "J6": -1.8}
+AUTO_HOME = {"J1": 32, "J3": -14.76, "J4": 86.4, "J5": 2.61, "J6": -1.8}
 AUTO_STEPS = (
     AutoStep("Home", AUTO_HOME),
     AutoStep("Turn to position 1", {"J6": 60}),
@@ -39,7 +39,7 @@ AUTO_STEPS = (
     AutoStep("Lift from position 1", {"J5": 2.61}),
     AutoStep("Turn to position 3", {"J6": -60}),
     AutoStep("Lower at position 3", {"J5": 52.61}),
-    AutoStep("Open gripper at position 3", {"J1": 90}, milestone="placed_at_3"),
+    AutoStep("Open gripper at position 3", {"J1": 32}, milestone="placed_at_3"),
     AutoStep("Lift from position 3", {"J5": 2.61}),
     AutoStep("Turn to position 2", {"J6": 90}),
     AutoStep("Lower at position 2", {"J5": 52.61}),
@@ -47,7 +47,7 @@ AUTO_STEPS = (
     AutoStep("Lift from position 2", {"J5": 2.61}),
     AutoStep("Turn to position 4", {"J6": -90}),
     AutoStep("Lower at position 4", {"J5": 52.61}),
-    AutoStep("Open gripper at position 4", {"J1": 90}, milestone="placed_at_4"),
+    AutoStep("Open gripper at position 4", {"J1": 32}, milestone="placed_at_4"),
     AutoStep("Return home", AUTO_HOME),
 )
 AUTO_ACTIVE = ("running", "stopping")
