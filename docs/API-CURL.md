@@ -101,6 +101,9 @@ Run requests in Terminal 2. To change fault modes, press Ctrl+C in Terminal 1 an
 | `POST /joints/{joint}/step` | `204`, empty | `400`, `404` (unknown joint), `408`, `409`, `500`, `503` |
 | `POST /joints/angles` | `204`, empty | `400`, `408`, `500`, `503` |
 | `POST /end-effector/position` | `204`, empty | `400`, `408`, `422`, `500`, `503` |
+| `POST /auto` | `202`, starts one cycle and returns its run ID | `409`, `503` |
+| `GET /auto` | `200`, latest run status and milestone | A failed run includes an `error` field |
+| `POST /auto/stop` | `200`, stops the cycle after the current step | `400`, `408`, `409` |
 | Unknown GET/POST path | — | `404` |
 | Unimplemented method such as PUT | — | `501` from Python's base handler, with an HTML error body |
 
@@ -221,7 +224,7 @@ python3 -c 'import sys; sys.stdout.write("x" * 4097)' |
     -H 'Content-Type: application/json' --data-binary @-
 ```
 
-The oversized request returns `{"error":"Request body must be between 1 and 4096 bytes"}`. Exactly 4096 bytes passes the size check but must still be valid JSON with valid fields. The handler requires a positive Content-Length and rejects any Transfer-Encoding header. Content-Type itself is not validated: changing it alone does not reproduce a failure in this API.
+The oversized request returns `{"error":"Request body must be between 1 and 4096 bytes"}`. Exactly 4096 bytes passes the size check but must still be valid JSON with valid fields. Routes that take a JSON body require a positive Content-Length and reject any Transfer-Encoding header. `POST /auto` needs no body. Content-Type itself is not validated: changing it alone does not reproduce a failure in this API.
 
 ## 5. Unknown routes and joints → 404; unsupported methods → 501
 
@@ -240,6 +243,19 @@ curl -sS -i --max-time 10 -X PUT "$BASE_URL/state"
 ```
 
 The first four return `404`; the old single-joint angle endpoint and separate XYZ GET endpoint have been removed. The last request returns `501` with an HTML error body. DELETE, PATCH, HEAD, and OPTIONS are also unimplemented and return `501`. Paths are exact: `/state/` and `/state?test=1` return `404`.
+
+### Run one Auto cycle
+
+Use the local fake controller in normal mode.
+
+```sh
+curl -sS -i --max-time 10 -X POST "$BASE_URL/auto"
+curl -sS -i --max-time 10 "$BASE_URL/auto"
+```
+
+Start returns `202` with the run ID. Poll `GET /auto` to see the last completed
+milestone and final status. To stop between steps, send that run ID in a JSON body
+to `POST /auto/stop`. See the [Auto API documentation](../README.md#auto-mode).
 
 ## 6. Step outward at a joint limit → 409
 
@@ -393,4 +409,6 @@ There is no `/api` prefix, crash-report endpoint, or command-results endpoint in
 
 ## Verification
 
-All 24 shell blocks passed zsh syntax checks. The curl success, validation, unknown-route/method, limit, unreachable-target, SDK-failure, controller-timeout/busy, body-timeout, and stopped-server scenarios were exercised against the local fake controller. The existing hardware-free suite passed all 87 tests with `python3 -B -m unittest discover -s tests -v`. These checks do not verify the physical robot, firmware, or installed SDK.
+The hardware-free suite (`python3 -B -m unittest discover -s tests -v`) covers
+the Auto movement order, stopping between steps, and reporting a failed step.
+These checks do not verify the physical robot, firmware, or installed SDK.

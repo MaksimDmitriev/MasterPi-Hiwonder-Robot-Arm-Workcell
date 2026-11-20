@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from typing import NamedTuple, Optional
 
 from robot_kinematics import ArmCoordinate, UnreachableCoordinateError
 
@@ -21,6 +22,36 @@ MAX_PULSE = 2500
 CONTROLLER_TIMEOUT_SECONDS = 5.0
 JOINTS = {"J1": 1, "J3": 3, "J4": 4, "J5": 5, "J6": 6}
 LOGGER = logging.getLogger(__name__)
+
+
+class AutoStep(NamedTuple):
+    name: str
+    angles: dict
+    milestone: Optional[str] = None
+
+
+AUTO_HOME = {"J1": 32, "J3": -14.76, "J4": 86.4, "J5": 2.61, "J6": -1.8}
+AUTO_STEPS = (
+    AutoStep("Home", AUTO_HOME),
+    AutoStep("Turn to position 1", {"J6": 60}),
+    AutoStep("Lower at position 1", {"J5": 52.61}),
+    AutoStep("Close gripper at position 1", {"J1": 12}, milestone="picked_from_1"),
+    AutoStep("Lift from position 1", {"J5": 2.61}),
+    AutoStep("Turn to position 3", {"J6": -60}),
+    AutoStep("Lower at position 3", {"J5": 52.61}),
+    AutoStep("Open gripper at position 3", {"J1": 32}, milestone="placed_at_3"),
+    AutoStep("Lift from position 3", {"J5": 2.61}),
+    AutoStep("Turn to position 2", {"J6": 90}),
+    AutoStep("Lower at position 2", {"J5": 52.61}),
+    AutoStep("Close gripper at position 2", {"J1": 12}, milestone="picked_from_2"),
+    AutoStep("Lift from position 2", {"J5": 2.61}),
+    AutoStep("Turn to position 4", {"J6": -90}),
+    AutoStep("Lower at position 4", {"J5": 52.61}),
+    AutoStep("Open gripper at position 4", {"J1": 32}, milestone="placed_at_4"),
+    AutoStep("Lift from position 4", {"J5": 2.61}),
+    AutoStep("Return home", AUTO_HOME),
+)
+AUTO_ACTIVE = ("running", "stopping")
 
 
 class APIError(Exception):
@@ -184,8 +215,61 @@ class RobotController:
 
 
 
+class AutoCycle:
+    def __init__(self, controller):
+        self.controller = controller
+        self.lock = threading.Lock()
+        self.run = {"run_id": None, "status": "idle", "milestone": None}
+
+    def status(self):
+        with self.lock:
+            return self.run.copy()
+
+    def start(self, request_id):
+        with self.lock:
+            if self.run["status"] in AUTO_ACTIVE:
+                raise APIError(409, "Auto mode is already running")
+            if self.controller.lock.locked():
+                raise APIError(503, "Controller is busy with a previous request")
+            self.run = {"run_id": request_id, "status": "running", "milestone": None}
+            threading.Thread(target=self.run_steps, args=(request_id,), daemon=True,
+                             name="auto-" + request_id).start()
+            return self.run.copy()
+
+    def stop(self, run_id):
+        with self.lock:
+            if self.run["run_id"] != run_id:
+                raise APIError(409, "Auto run is no longer current")
+            if self.run["status"] == "running":
+                self.run["status"] = "stopping"
+            return self.run.copy()
+
+    def run_steps(self, request_id):
+        for step, (name, angles, milestone) in enumerate(AUTO_STEPS, start=1):
+            with self.lock:
+                if self.run["status"] == "stopping":
+                    self.run["status"] = "stopped"
+                    return
+            LOGGER.info("Auto run_id=%s step=%d name=%s", request_id, step, name)
+            try:
+                self.controller.execute(lambda: self.controller.set_angles(angles), may_move=True,
+                                        request_id=f"{request_id}-{step}")
+            except Exception as exc:
+                LOGGER.exception("Auto run_id=%s failed at step=%d name=%s", request_id, step, name)
+                detail = str(exc) if isinstance(exc, APIError) else "Controller movement failed"
+                with self.lock:
+                    self.run.update(status="failed", error=f"Step {step} ({name}): {detail}")
+                return
+            if milestone is not None:
+                with self.lock:
+                    self.run["milestone"] = milestone
+        with self.lock:
+            self.run["status"] = "completed"
+
+
 def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematics_factory=None):
     controller = RobotController(board, controller_timeout, kinematics_factory)
+    auto = AutoCycle(controller)
 
     class CommandHandler(BaseHTTPRequestHandler):
         timeout = 5
@@ -286,17 +370,39 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
         def do_GET(self):
             if self.path == "/state":
                 self.run_operation(controller.state)
+            elif self.path == "/auto":
+                self.respond(200, auto.status())
             else:
-                self.respond(404, {"error": "Use GET /state"})
+                self.respond(404, {"error": "Use GET /state or GET /auto"})
 
         def do_POST(self):
-            parts = self.path.split("/")
+            path = self.path
+            parts = path.split("/")
             is_step = (len(parts) == 4 and parts[1] == "joints"
                        and parts[2] in JOINTS and parts[3] == "step")
-            is_angles = self.path == "/joints/angles"
-            is_position = self.path == "/end-effector/position"
-            if not (is_step or is_angles or is_position):
+            is_angles = path == "/joints/angles"
+            is_position = path == "/end-effector/position"
+            is_auto = path in ("/auto", "/auto/stop")
+            if not (is_step or is_angles or is_position or is_auto):
                 self.respond(404, {"error": "Unknown endpoint or joint"})
+                return
+
+            if is_auto:
+                try:
+                    if path == "/auto":
+                        self.respond(202, auto.start(self.request_id))
+                    else:
+                        payload = self.read_body()
+                        run_id = payload.get("run_id") if isinstance(payload, dict) else None
+                        if not isinstance(run_id, str) or not run_id:
+                            raise APIError(400, "Expected a run_id")
+                        self.respond(200, auto.stop(run_id))
+                except APIError as exc:
+                    self.respond(exc.status, {"error": str(exc)})
+                return
+
+            if auto.status()["status"] in AUTO_ACTIVE:
+                self.respond(409, {"error": "Auto mode is running"})
                 return
             try:
                 payload = self.read_body()
