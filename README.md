@@ -67,12 +67,13 @@ Run the server on the robot and capture its HTTP and PWM logs:
 
 ```sh
 cd ~/masterPi-Hiwonder-Robot-Arm-Workcell
-python3 -u command_server.py 2>&1 | tee readback-debug.log
+python3 -u command_server.py --log-level DEBUG 2>&1 | tee readback-debug.log
 ```
 
 Stop the existing server before starting this command, so port 8000 belongs to
 the process whose logs you are watching. Deploy the updated `command_server.py`
-alongside `robot_kinematics.py` first. INFO logs are enabled by default.
+alongside `robot_kinematics.py` first. The default INFO level shows HTTP requests,
+PWM reads, and failure diagnostics. Use DEBUG to include HTTP response lines.
 
 Test readback without sending a movement command, first on the robot:
 

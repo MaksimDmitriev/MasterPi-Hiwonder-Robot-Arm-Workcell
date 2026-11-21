@@ -90,6 +90,7 @@ class RobotController:
         # A stalled SDK call retains this lock. Never queue a movement that could
         # execute later after its HTTP request has already failed.
         if not self.lock.acquire(blocking=False):
+            LOGGER.warning("Controller busy request_id=%s may_move=%s", request_id, may_move)
             raise APIError(503, "Controller is busy with a previous request")
         self.deadline = time.monotonic() + self.timeout
         done = threading.Event()
@@ -106,6 +107,9 @@ class RobotController:
 
         threading.Thread(target=work, daemon=True, name="robot-" + request_id).start()
         if not done.wait(self.timeout):
+            LOGGER.error("Controller timeout request_id=%s timeout_seconds=%s may_move=%s; "
+                         "worker retains lock until SDK call finishes",
+                         request_id, self.timeout, may_move)
             message = "Controller request timed out"
             if may_move:
                 message += "; movement may have been sent. Read state before retrying"
@@ -238,6 +242,7 @@ class AutoCycle:
                 self.controller.execute(lambda: self.controller.set_angles(angles), may_move=True,
                                         request_id=f"{request_id}-{step}")
             except Exception as exc:
+                LOGGER.exception("Auto run_id=%s failed at step=%d name=%s", request_id, step, name)
                 detail = str(exc) if isinstance(exc, APIError) else "Controller movement failed"
                 with self.lock:
                     self.run.update(status="failed", error=f"Step {step} ({name}): {detail}")
@@ -263,6 +268,8 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
             try:
                 super().handle_one_request()
             except Exception:
+                LOGGER.exception("Unhandled HTTP failure request_id=%s request=%r response_started=%s",
+                                 self.request_id, getattr(self, "requestline", ""), self.response_started)
                 self.close_connection = True
                 if not self.response_started and hasattr(self, "request_version"):
                     try:
@@ -282,7 +289,7 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
 
         def send_error(self, code, message=None, explain=None):
             super().send_error(code, message, explain)
-            LOGGER.info("HTTP response sent request_id=%s status=%s", self.request_id, code)
+            LOGGER.debug("HTTP response sent request_id=%s status=%s", self.request_id, code)
 
         def send_response(self, code, message=None):
             self.response_started = True
@@ -299,6 +306,8 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
             except (TypeError, ValueError, OverflowError):
                 # Encode before sending headers so a bad SDK result cannot turn
                 # into an EOF while the client waits for the HTTP status line.
+                LOGGER.exception("Response JSON serialization failed request_id=%s status=%s",
+                                 self.request_id, status)
                 status = 500
                 body = b'{"error":"Could not serialize robot response"}'
             self.send_response(status)
@@ -307,8 +316,8 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-            LOGGER.info("HTTP response sent request_id=%s status=%s body=%s",
-                        self.request_id, status, body.decode("utf-8"))
+            LOGGER.debug("HTTP response sent request_id=%s status=%s body=%s",
+                         self.request_id, status, body.decode("utf-8"))
 
         def read_body(self):
             try:
@@ -329,14 +338,17 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", "0")
             self.end_headers()
-            LOGGER.info("HTTP response sent request_id=%s status=204 body=None", self.request_id)
+            LOGGER.debug("HTTP response sent request_id=%s status=204 body=None", self.request_id)
 
         def run_operation(self, operation, may_move=False, no_content=False):
             try:
                 payload = controller.execute(operation, may_move=may_move, request_id=self.request_id)
             except APIError as exc:
+                LOGGER.warning("Robot API error request_id=%s status=%s message=%s",
+                               self.request_id, exc.status, exc, exc_info=exc.status >= 500)
                 self.respond(exc.status, {"error": str(exc)})
             except Exception:
+                LOGGER.exception("Robot request failed request_id=%s", self.request_id)
                 message = "Robot request failed"
                 if may_move:
                     message += "; movement may have been sent. Read state before retrying"
@@ -443,6 +455,8 @@ def main():
     board.enable_reception()
     # HTTP requests and all SDK reads/movements execute serially.
     with HTTPServer((args.host, args.port), make_handler(board)) as server:
+        print("Listening on http://{}:{} (Ctrl+C to stop)".format(
+            *server.server_address), flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

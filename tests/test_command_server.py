@@ -130,8 +130,10 @@ class CommandServerTests(unittest.TestCase):
 
     def test_read_failure_identifies_the_joint_in_the_response(self):
         self.board.pwm_servo_read_position.side_effect = RuntimeError("serial port disconnected")
-        self.assertEqual(self.request(path="/state", method="GET"),
-                         (503, {"error": "Could not read controller position for J1"}))
+        with self.assertLogs("command_server", level="WARNING") as captured:
+            self.assertEqual(self.request(path="/state", method="GET"),
+                             (503, {"error": "Could not read controller position for J1"}))
+        self.assertIn("RuntimeError: serial port disconnected", "\n".join(captured.output))
 
     def test_http_and_pwm_logs_share_the_same_request_id(self):
         body = '{"direction":"increase"}'
@@ -149,6 +151,8 @@ class CommandServerTests(unittest.TestCase):
 
         self.assertRegex(request_id, r"^[a-f0-9]{12}$")
         started, completed, request, response = captured.records
+        self.assertEqual([record.levelname for record in captured.records],
+                         ["INFO", "INFO", "INFO", "DEBUG"])
         for record in (started, completed):
             self.assertEqual(record.threadName, f"robot-{request_id}")
         self.assertEqual(started.getMessage(), "PWM read started joint=J5 servo_id=5")
@@ -158,6 +162,24 @@ class CommandServerTests(unittest.TestCase):
                          f"HTTP request_id={request_id} 'POST /joints/J5/step HTTP/1.1' body={body!r}")
         self.assertEqual(response.getMessage(),
                          f"HTTP response sent request_id={request_id} status=204 body=None")
+
+    def test_protocol_error_response_is_logged_at_debug(self):
+        with self.assertLogs("command_server", level="DEBUG") as captured:
+            connection = http.client.HTTPConnection(*self.server.server_address, timeout=5)
+            try:
+                connection.request("PUT", "/state")
+                with connection.getresponse() as response:
+                    self.assertEqual(response.status, 501)
+                    request_id = response.getheader("X-Request-ID")
+                    response.fp.read()
+            finally:
+                connection.close()
+
+        request, response = captured.records
+        self.assertEqual(request.levelname, "INFO")
+        self.assertEqual(response.levelname, "DEBUG")
+        self.assertEqual(response.getMessage(),
+                         f"HTTP response sent request_id={request_id} status=501")
 
     def test_responses_explicitly_disable_connection_reuse(self):
         # The handler serves one request per connection (HTTP/1.0). Clients
