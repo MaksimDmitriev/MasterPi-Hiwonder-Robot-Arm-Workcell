@@ -97,15 +97,11 @@ class RobotController:
         result = {}
 
         def work():
-            started = time.monotonic()
-            LOGGER.info("Controller operation started may_move=%s", may_move)
             try:
                 result["value"] = operation()
             except Exception as exc:
                 result["error"] = exc
             finally:
-                LOGGER.info("Controller worker finished elapsed_ms=%.1f failed=%s",
-                            (time.monotonic() - started) * 1000, "error" in result)
                 self.lock.release()
                 done.set()
 
@@ -129,28 +125,24 @@ class RobotController:
     def read_pulse(self, joint):
         self.check_deadline()
         started = time.monotonic()
-        LOGGER.info("PWM read started joint=%s servo_id=%s", joint, JOINTS[joint])
+        LOGGER.debug("PWM read started joint=%s servo_id=%s", joint, JOINTS[joint])
         try:
             value = self.board.pwm_servo_read_position(JOINTS[joint])
         except Exception as exc:
             raise APIError(503, "Could not read controller position for " + joint) from exc
-        LOGGER.debug("PWM raw result joint=%s value=%r type=%s elapsed_ms=%.1f",
-                     joint, value, type(value).__name__, (time.monotonic() - started) * 1000)
         # SDK versions may return a scalar or a one-element list/tuple.
         if isinstance(value, (list, tuple)) and len(value) == 1:
             value = value[0]
         if type(value) is not int or not MIN_PULSE <= value <= MAX_PULSE:
             raise APIError(503, "No valid controller position for " + joint)
-        LOGGER.info("PWM read completed joint=%s pulse=%s elapsed_ms=%.1f",
-                    joint, value, (time.monotonic() - started) * 1000)
+        LOGGER.debug("PWM read completed joint=%s pulse=%s elapsed_ms=%.1f",
+                     joint, value, (time.monotonic() - started) * 1000)
         return value
 
     def state(self):
-        LOGGER.info("State read started")
         kinematics = self.get_kinematics()
         pulses = {joint: self.read_pulse(joint) for joint in JOINTS}
         self.check_deadline()
-        LOGGER.info("Forward kinematics started")
         try:
             position = kinematics.read_position(
                 {JOINTS[joint]: pulse for joint, pulse in pulses.items() if joint != "J1"}
@@ -158,8 +150,6 @@ class RobotController:
         except Exception as exc:
             raise APIError(503, "Could not calculate end effector position from controller PWM") from exc
         self.check_deadline()
-        LOGGER.debug("Forward kinematics result=%r", position)
-        LOGGER.info("State read completed")
         return {
             "joints": {joint: joint_state(joint, pulse)["angle_degrees"]
                        for joint, pulse in pulses.items()},
@@ -194,12 +184,10 @@ class RobotController:
 
     def get_kinematics(self):
         if self.kinematics is None:
-            LOGGER.info("Kinematics SDK loading started")
             try:
                 self.kinematics = self.kinematics_factory(self.board)
             except Exception as exc:
                 raise APIError(503, "Could not load MasterPi inverse kinematics") from exc
-            LOGGER.info("Kinematics SDK loading completed")
         self.check_deadline()
         return self.kinematics
 
@@ -250,7 +238,6 @@ class AutoCycle:
                 if self.run["status"] == "stopping":
                     self.run["status"] = "stopped"
                     return
-            LOGGER.info("Auto run_id=%s step=%d name=%s", request_id, step, name)
             try:
                 self.controller.execute(lambda: self.controller.set_angles(angles), may_move=True,
                                         request_id=f"{request_id}-{step}")
@@ -276,10 +263,8 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
 
         def handle_one_request(self):
             self.request_id = uuid.uuid4().hex[:12]
+            self.request_body = None
             self.response_started = False
-            started = time.monotonic()
-            LOGGER.info("HTTP connection accepted request_id=%s client=%s",
-                        self.request_id, self.client_address)
             try:
                 super().handle_one_request()
             except Exception:
@@ -290,13 +275,21 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
                     try:
                         self.respond(500, {"error": "Robot request failed"})
                     except OSError:
-                        LOGGER.exception("Could not send error response request_id=%s", self.request_id)
-            finally:
-                LOGGER.info("HTTP request finished request_id=%s elapsed_ms=%.1f",
-                            self.request_id, (time.monotonic() - started) * 1000)
+                        pass
 
         def log_message(self, format, *args):
-            LOGGER.info("HTTP request_id=%s %s", self.request_id, format % args)
+            # Suppress the base handler's separate error messages.
+            pass
+
+        def log_request(self, code="-", size="-"):
+            body = self.request_body
+            if body is not None:
+                body = body.decode("utf-8", errors="backslashreplace")
+            LOGGER.debug("HTTP request_id=%s %r body=%r", self.request_id, self.requestline, body)
+
+        def send_error(self, code, message=None, explain=None):
+            super().send_error(code, message, explain)
+            LOGGER.debug("HTTP response sent request_id=%s status=%s", self.request_id, code)
 
         def send_response(self, code, message=None):
             self.response_started = True
@@ -323,8 +316,8 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-            LOGGER.info("HTTP response sent request_id=%s status=%s bytes=%s",
-                        self.request_id, status, len(body))
+            LOGGER.debug("HTTP response sent request_id=%s status=%s body=%s",
+                         self.request_id, status, body.decode("utf-8"))
 
         def read_body(self):
             try:
@@ -333,7 +326,8 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
                 length = int(self.headers.get("Content-Length", "0"))
                 if not 0 < length <= 4096:
                     raise ValueError("Request body must be between 1 and 4096 bytes")
-                return json.loads(self.rfile.read(length))
+                self.request_body = self.rfile.read(length)
+                return json.loads(self.request_body)
             except (ValueError, UnicodeDecodeError) as exc:
                 raise APIError(400, str(exc)) from exc
             except OSError as exc:
@@ -344,11 +338,9 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", "0")
             self.end_headers()
-            LOGGER.info("HTTP response sent request_id=%s status=204 bytes=0", self.request_id)
+            LOGGER.debug("HTTP response sent request_id=%s status=204 body=None", self.request_id)
 
         def run_operation(self, operation, may_move=False, no_content=False):
-            LOGGER.info("HTTP dispatch request_id=%s method=%s path=%s may_move=%s",
-                        self.request_id, self.command, self.path, may_move)
             try:
                 payload = controller.execute(operation, may_move=may_move, request_id=self.request_id)
             except APIError as exc:
@@ -448,8 +440,11 @@ def main():
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--log-level", choices=("DEBUG", "INFO", "WARNING", "ERROR"), default="INFO")
     args = parser.parse_args()
+    handler = logging.StreamHandler()
+    handler.addFilter(logging.Filter(LOGGER.name))
     logging.basicConfig(level=args.log_level,
-                        format="%(asctime)s %(levelname)s [%(threadName)s] %(message)s")
+                        format="%(asctime)s %(levelname)s [%(threadName)s] %(message)s",
+                        handlers=[handler])
 
     sys.path.insert(0, "/home/pi/MasterPi/masterpi_sdk/common_sdk")
     from common.ros_robot_controller_sdk import Board
@@ -458,7 +453,6 @@ def main():
     if not callable(getattr(board, "pwm_servo_read_position", None)):
         parser.error("Installed Board SDK does not support pwm_servo_read_position")
     board.enable_reception()
-    LOGGER.info("Controller reception enabled; controller_timeout_seconds=%s", CONTROLLER_TIMEOUT_SECONDS)
     # HTTP requests and all SDK reads/movements execute serially.
     with HTTPServer((args.host, args.port), make_handler(board)) as server:
         print("Listening on http://{}:{} (Ctrl+C to stop)".format(

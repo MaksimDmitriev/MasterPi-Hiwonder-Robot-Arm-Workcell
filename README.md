@@ -63,7 +63,7 @@ Stop with Ctrl+C. Running `set_home.py` separately still commands the saved home
 
 ## Debugging failed readback
 
-Run the updated server on the robot with detailed logs captured to a file:
+Run the server on the robot and capture its HTTP and PWM logs:
 
 ```sh
 cd ~/masterPi-Hiwonder-Robot-Arm-Workcell
@@ -72,8 +72,8 @@ python3 -u command_server.py --log-level DEBUG 2>&1 | tee readback-debug.log
 
 Stop the existing server before starting this command, so port 8000 belongs to
 the process whose logs you are watching. Deploy the updated `command_server.py`
-alongside `robot_kinematics.py` first. INFO logs are enabled by default; DEBUG
-also records raw SDK result values/types and calculated XYZ.
+alongside `robot_kinematics.py` first. The default INFO level shows warnings and
+errors. Use DEBUG to include HTTP requests, responses, and PWM reads.
 
 Test readback without sending a movement command, first on the robot:
 
@@ -98,33 +98,20 @@ The HTTP/1.0 server closes the socket after each response and explicitly sends
 `Connection: close` on acknowledgments, state responses, and errors. Without
 this header, OkHttp can pool the command's socket and attempt the next GET on
 that closing connection. This can produce `unexpected end of stream` without
-any new connection or `/state` dispatch in the server log. Keep automatic
+a `/state` request in the server log. Keep automatic
 movement retries disabled; deploy the server header fix instead.
 
-Each accepted connection receives a `request_id`, also returned in the
-`X-Request-ID` response header. The controller worker's thread name is
-`robot-<request_id>`, matching its HTTP logs. Logs show:
+The request log includes the ID, method, path, and body when the handler reads one.
+The response log includes the same ID, HTTP status, and JSON body when present.
+That ID also appears in the client's `X-Request-ID` response header. PWM reads log
+the joint and servo ID before reading, then the pulse and elapsed time on success.
+The PWM worker thread is named `robot-<request_id>`.
 
-- HTTP acceptance, method/path dispatch, response status/byte count, and elapsed time.
-- Kinematics SDK loading, each joint's PWM read start/completion, and forward kinematics.
-- Controller timeouts and busy rejections; a timed-out SDK worker retains the lock
-  until it finishes, and its later completion is logged separately.
-- Full tracebacks for controller/kinematics failures, including underlying exceptions
-  previously hidden behind HTTP 503 messages, plus serialization/socket failures.
-
-If the last stage is a PWM read start followed by a timeout, that SDK call is
-blocked. A 503 traceback identifies SDK loading, calibration, or read failures.
-A response serialization error now returns JSON HTTP 500 before any success
-headers are sent; previously an unencodable result could close the connection
-without an HTTP response. This is one possible EOF cause, not a diagnosis from
-the Android exception alone.
-
-If robot-local curl succeeds but remote curl fails, investigate the listener and
-network path. If there is no accepted-connection log for a failed attempt, verify
-the robot IP/port and which server process owns it. A process crash or termination
-can still end a connection without an application traceback; check the terminal
-or service supervisor logs in that case. If the robot uses systemd, capture the
-actual unit's journal as well with `journalctl -u <unit-name> -f`.
+A 503 response body describes the controller error. A serialization failure returns
+a JSON 500 before success headers are sent. If robot-local curl succeeds but remote
+curl fails, verify the robot IP, port, and network path. For process exits, check
+the service supervisor logs. If the robot uses systemd, follow the unit's journal
+with `journalctl -u <unit-name> -f`.
 
 ## Joint identifiers and angles
 

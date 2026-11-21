@@ -104,9 +104,8 @@ class CommandServerTests(unittest.TestCase):
 
     def test_failed_auto_step_reports_the_error_and_does_not_continue(self):
         self.board.pwm_servo_set_position.side_effect = RuntimeError("SDK unavailable")
-        with self.assertLogs("command_server", level="ERROR"):
-            self.assertEqual(self.request(path="/auto")[0], 202)
-            run = self.wait_for_auto("failed")
+        self.assertEqual(self.request(path="/auto")[0], 202)
+        run = self.wait_for_auto("failed")
         self.assertIsNone(run["milestone"])
         self.assertIn("Step 2 (Turn to position 1)", run["error"])
         self.board.pwm_servo_set_position.assert_called_once()
@@ -117,11 +116,8 @@ class CommandServerTests(unittest.TestCase):
 
     def test_unserializable_state_returns_500_instead_of_closing_connection(self):
         self.ik.read_position.return_value = {"x": object(), "y": 6.0, "z": 18.0}
-        with self.assertLogs("command_server", level="ERROR") as logs:
-            status, payload = self.request(path="/state", method="GET")
+        status, payload = self.request(path="/state", method="GET")
         self.assertEqual((status, payload), (500, {"error": "Could not serialize robot response"}))
-        self.assertIn("Response JSON serialization failed request_id=", "\n".join(logs.output))
-        self.assertIn("TypeError", "\n".join(logs.output))
         self.ik.read_position.return_value = {"x": 0.0, "y": 6.0, "z": 18.0}
         self.assertEqual(self.request(path="/state", method="GET")[0], 200)
         self.board.pwm_servo_set_position.assert_not_called()
@@ -129,36 +125,61 @@ class CommandServerTests(unittest.TestCase):
 
     def test_nonfinite_state_returns_json_error(self):
         self.ik.read_position.return_value = {"x": float("nan"), "y": 6.0, "z": 18.0}
-        with self.assertLogs("command_server", level="ERROR"):
-            self.assertEqual(self.request(path="/state", method="GET"),
-                             (500, {"error": "Could not serialize robot response"}))
+        self.assertEqual(self.request(path="/state", method="GET"),
+                         (500, {"error": "Could not serialize robot response"}))
 
-    def test_read_failure_logs_original_sdk_exception_and_joint(self):
+    def test_read_failure_identifies_the_joint_in_the_response(self):
         self.board.pwm_servo_read_position.side_effect = RuntimeError("serial port disconnected")
-        with self.assertLogs("command_server", level="DEBUG") as logs:
-            self.assertEqual(self.request(path="/state", method="GET")[0], 503)
-        output = "\n".join(logs.output)
-        self.assertIn("PWM read started joint=J1 servo_id=1", output)
-        self.assertIn("RuntimeError: serial port disconnected", output)
-        self.assertIn("Could not read controller position for J1", output)
+        with self.assertLogs("command_server", level="WARNING") as captured:
+            self.assertEqual(self.request(path="/state", method="GET"),
+                             (503, {"error": "Could not read controller position for J1"}))
+        self.assertIn("RuntimeError: serial port disconnected", "\n".join(captured.output))
 
-    def test_response_id_correlates_http_logs_and_controller_thread(self):
-        connection = http.client.HTTPConnection(*self.server.server_address, timeout=5)
-        try:
-            with self.assertLogs("command_server", level="DEBUG") as logs:
-                connection.request("GET", "/state")
-                response = connection.getresponse()
-                request_id = response.getheader("X-Request-ID")
-                response.read()
-            self.assertEqual(response.status, 200)
-            self.assertRegex(request_id, r"^[a-f0-9]{12}$")
-            self.assertTrue(any("request_id=" + request_id in record.getMessage()
-                                for record in logs.records))
-            self.assertTrue(any(record.threadName == "robot-" + request_id
-                                and record.getMessage() == "State read started"
-                                for record in logs.records))
-        finally:
-            connection.close()
+    def test_http_and_pwm_logs_share_the_same_request_id(self):
+        body = '{"direction":"increase"}'
+        with self.assertLogs("command_server", level="DEBUG") as captured:
+            connection = http.client.HTTPConnection(*self.server.server_address, timeout=5)
+            try:
+                connection.request("POST", "/joints/J5/step", body)
+                with connection.getresponse() as response:
+                    request_id = response.getheader("X-Request-ID")
+                    self.assertEqual(response.status, 204)
+                    # Wait for EOF so the request handler has logged its response.
+                    self.assertEqual(response.fp.read(), b"")
+            finally:
+                connection.close()
+
+        self.assertRegex(request_id, r"^[a-f0-9]{12}$")
+        started, completed, request, response = captured.records
+        self.assertEqual([record.levelname for record in captured.records],
+                         ["DEBUG", "DEBUG", "DEBUG", "DEBUG"])
+        for record in (started, completed):
+            self.assertEqual(record.threadName, f"robot-{request_id}")
+        self.assertEqual(started.getMessage(), "PWM read started joint=J5 servo_id=5")
+        self.assertRegex(completed.getMessage(),
+                         r"^PWM read completed joint=J5 pulse=1529 elapsed_ms=\d+\.\d$")
+        self.assertEqual(request.getMessage(),
+                         f"HTTP request_id={request_id} 'POST /joints/J5/step HTTP/1.1' body={body!r}")
+        self.assertEqual(response.getMessage(),
+                         f"HTTP response sent request_id={request_id} status=204 body=None")
+
+    def test_protocol_error_response_is_logged_at_debug(self):
+        with self.assertLogs("command_server", level="DEBUG") as captured:
+            connection = http.client.HTTPConnection(*self.server.server_address, timeout=5)
+            try:
+                connection.request("PUT", "/state")
+                with connection.getresponse() as response:
+                    self.assertEqual(response.status, 501)
+                    request_id = response.getheader("X-Request-ID")
+                    response.fp.read()
+            finally:
+                connection.close()
+
+        request, response = captured.records
+        self.assertEqual(request.levelname, "DEBUG")
+        self.assertEqual(response.levelname, "DEBUG")
+        self.assertEqual(response.getMessage(),
+                         f"HTTP response sent request_id={request_id} status=501")
 
     def test_responses_explicitly_disable_connection_reuse(self):
         # The handler serves one request per connection (HTTP/1.0). Clients
@@ -255,8 +276,7 @@ class CommandServerTests(unittest.TestCase):
 
     def test_ik_failure_does_not_retry_or_wait(self):
         self.ik.move_to.side_effect = RuntimeError("offline")
-        with self.assertLogs(level="ERROR"):
-            self.assertEqual(self.request('{"x":0,"y":6,"z":18}', "/end-effector/position")[0], 500)
+        self.assertEqual(self.request('{"x":0,"y":6,"z":18}', "/end-effector/position")[0], 500)
         self.ik.move_to.assert_called_once()
         self.sleep.assert_not_called()
 
@@ -290,8 +310,7 @@ class CommandServerTests(unittest.TestCase):
 
     def test_sdk_failure_returns_error_and_server_stays_available(self):
         self.board.pwm_servo_set_position.side_effect = RuntimeError("SDK unavailable")
-        with self.assertLogs(level="ERROR"):
-            self.assertEqual(self.request('{"direction":"increase"}')[0], 500)
+        self.assertEqual(self.request('{"direction":"increase"}')[0], 500)
         self.sleep.assert_not_called()
         self.board.pwm_servo_set_position.side_effect = None
         self.assertEqual(self.request('{"direction":"increase"}')[0], 204)
