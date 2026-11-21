@@ -99,11 +99,11 @@ Run requests in Terminal 2. To change fault modes, press Ctrl+C in Terminal 1 an
 | --- | --- | --- |
 | `GET /state` | `200`, angles and XYZ | `503` for controller/kinematics failure or timeout; unexpected exceptions can yield `500` |
 | `POST /joints/{joint}/step` | `204`, empty | `400`, `404` (unknown joint), `408`, `409`, `500`, `503` |
-| `POST /joints/angles` | `204`, empty | `400`, `408`, `500`, `503` |
-| `POST /end-effector/position` | `204`, empty | `400`, `408`, `422`, `500`, `503` |
+| `POST /joints/angles` | `204`, empty | `400`, `408`, `409`, `500`, `503` |
+| `POST /end-effector/position` | `204`, empty | `400`, `408`, `409`, `422`, `500`, `503` |
 | `POST /auto` | `202`, starts one cycle and returns its run ID | `409`, `503` |
 | `GET /auto` | `200`, latest run status and milestone | A failed run includes an `error` field |
-| `POST /auto/stop` | `200`, stops the cycle after the current step | `400`, `408`, `409` |
+| `POST /auto/stop` | `200`, returns the current run status and requests a stop if running | `400`, `408`, `409` |
 | Unknown GET/POST path | — | `404` |
 | Unimplemented method such as PUT | — | `501` from Python's base handler, with an HTML error body |
 
@@ -254,8 +254,16 @@ curl -sS -i --max-time 10 "$BASE_URL/auto"
 ```
 
 Start returns `202` with the run ID. Poll `GET /auto` to see the last completed
-milestone and final status. To stop between steps, send that run ID in a JSON body
-to `POST /auto/stop`. See the [Auto API documentation](../README.md#auto-mode).
+milestone and final status. While the cycle is `running` or `stopping`, another
+start returns `409` with `Auto mode is already running`, and manual movement
+requests return `409` with `Auto mode is running`.
+
+To request a stop, send that run ID in a JSON body to `POST /auto/stop`. An active
+run reports `stopping` while the current step finishes, then `stopped` if there
+are steps left to skip. If the final step finishes, the run reports `completed`.
+Stopping the latest finished run returns its existing status. A different run ID
+returns `409` with `Auto run is no longer current`. See the
+[Auto API documentation](../README.md#auto-mode).
 
 ## 6. Step outward at a joint limit → 409
 
