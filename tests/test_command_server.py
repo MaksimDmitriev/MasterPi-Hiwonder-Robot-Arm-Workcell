@@ -69,11 +69,11 @@ class CommandServerTests(unittest.TestCase):
         self.assertEqual(list(dict.fromkeys(milestones)),
                          [None, "picked_from_1", "placed_at_3", "picked_from_2", "placed_at_4"])
         expected_moves = [
-            [[1, 2500], [3, 1336], [4, 2460], [5, 1529], [6, 1480]],
+            [[1, 1856], [3, 1336], [4, 2460], [5, 1529], [6, 1480]],
             [[6, 2167]], [[5, 2085]], [[1, 1633]], [[5, 1529]],
-            [[6, 833]], [[5, 2085]], [[1, 2500]], [[5, 1529]],
+            [[6, 833]], [[5, 2085]], [[1, 1856]], [[5, 1529]],
             [[6, 2500]], [[5, 2085]], [[1, 1633]], [[5, 1529]],
-            [[6, 500]], [[5, 2085]], [[1, 2500]], [[5, 1529], [6, 1480]],
+            [[6, 500]], [[5, 2085]], [[1, 1856]], [[5, 1529]], [[6, 1480]],
         ]
         self.assertEqual(self.actions.mock_calls, [
             action for positions in expected_moves for action in (call.move(3.0, positions), call.sleep(3.0))
@@ -100,14 +100,14 @@ class CommandServerTests(unittest.TestCase):
             release.set()
         run = self.wait_for_auto("stopped")
         self.assertIsNone(run["milestone"])
-        self.board.pwm_servo_set_position.assert_called_once_with(3.0, [[6, 2167]])
+        self.board.pwm_servo_set_position.assert_called_once_with(3.0, [[1, 1856]])
 
     def test_failed_auto_step_reports_the_error_and_does_not_continue(self):
         self.board.pwm_servo_set_position.side_effect = RuntimeError("SDK unavailable")
         self.assertEqual(self.request(path="/auto")[0], 202)
         run = self.wait_for_auto("failed")
         self.assertIsNone(run["milestone"])
-        self.assertIn("Step 2 (Turn to position 1)", run["error"])
+        self.assertIn("Step 1 (Home)", run["error"])
         self.board.pwm_servo_set_position.assert_called_once()
 
     def test_state_xyz_uses_the_same_pwm_readings_as_joint_angles(self):
