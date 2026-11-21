@@ -125,7 +125,7 @@ class RobotController:
     def read_pulse(self, joint):
         self.check_deadline()
         started = time.monotonic()
-        LOGGER.info("PWM read started joint=%s servo_id=%s", joint, JOINTS[joint])
+        LOGGER.debug("PWM read started joint=%s servo_id=%s", joint, JOINTS[joint])
         try:
             value = self.board.pwm_servo_read_position(JOINTS[joint])
         except Exception as exc:
@@ -135,8 +135,8 @@ class RobotController:
             value = value[0]
         if type(value) is not int or not MIN_PULSE <= value <= MAX_PULSE:
             raise APIError(503, "No valid controller position for " + joint)
-        LOGGER.info("PWM read completed joint=%s pulse=%s elapsed_ms=%.1f",
-                    joint, value, (time.monotonic() - started) * 1000)
+        LOGGER.debug("PWM read completed joint=%s pulse=%s elapsed_ms=%.1f",
+                     joint, value, (time.monotonic() - started) * 1000)
         return value
 
     def state(self):
@@ -285,7 +285,7 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
             body = self.request_body
             if body is not None:
                 body = body.decode("utf-8", errors="backslashreplace")
-            LOGGER.info("HTTP request_id=%s %r body=%r", self.request_id, self.requestline, body)
+            LOGGER.debug("HTTP request_id=%s %r body=%r", self.request_id, self.requestline, body)
 
         def send_error(self, code, message=None, explain=None):
             super().send_error(code, message, explain)

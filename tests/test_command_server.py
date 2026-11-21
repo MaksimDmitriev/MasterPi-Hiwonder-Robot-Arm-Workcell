@@ -152,7 +152,7 @@ class CommandServerTests(unittest.TestCase):
         self.assertRegex(request_id, r"^[a-f0-9]{12}$")
         started, completed, request, response = captured.records
         self.assertEqual([record.levelname for record in captured.records],
-                         ["INFO", "INFO", "INFO", "DEBUG"])
+                         ["DEBUG", "DEBUG", "DEBUG", "DEBUG"])
         for record in (started, completed):
             self.assertEqual(record.threadName, f"robot-{request_id}")
         self.assertEqual(started.getMessage(), "PWM read started joint=J5 servo_id=5")
@@ -176,7 +176,7 @@ class CommandServerTests(unittest.TestCase):
                 connection.close()
 
         request, response = captured.records
-        self.assertEqual(request.levelname, "INFO")
+        self.assertEqual(request.levelname, "DEBUG")
         self.assertEqual(response.levelname, "DEBUG")
         self.assertEqual(response.getMessage(),
                          f"HTTP response sent request_id={request_id} status=501")

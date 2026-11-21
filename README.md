@@ -72,8 +72,8 @@ python3 -u command_server.py --log-level DEBUG 2>&1 | tee readback-debug.log
 
 Stop the existing server before starting this command, so port 8000 belongs to
 the process whose logs you are watching. Deploy the updated `command_server.py`
-alongside `robot_kinematics.py` first. The default INFO level shows HTTP requests,
-PWM reads, and failure diagnostics. Use DEBUG to include HTTP response lines.
+alongside `robot_kinematics.py` first. The default INFO level shows warnings and
+errors. Use DEBUG to include HTTP requests, responses, and PWM reads.
 
 Test readback without sending a movement command, first on the robot:
 
