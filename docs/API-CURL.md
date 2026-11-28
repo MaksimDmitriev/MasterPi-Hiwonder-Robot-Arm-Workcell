@@ -2,96 +2,15 @@
 
 This guide covers the routes in `command_server.py`, their response codes, and reproducible failures. Start with the local fake controller below: it uses the real HTTP handlers without loading the robot SDK or connecting to hardware. Its PWM values are virtual and its XYZ response is a fixed fixture, not a kinematics simulation.
 
-## 1. Start a local test server on your Mac
+## 1. Start a fake server on the robot
 
-In Terminal 1, enter this repository:
-
-```sh
-cd '/Users/maksimandpreeti/Desktop/Maksim/Robotics-Projects/Project-1-Robot-Arm-Workcell/MasterPi-Hiwonder-Robot-Arm-Workcell'
-python3 --version
-```
-
-Python 3 and macOS's built-in curl are sufficient; no pip packages are required. Save this temporary launcher outside the repository:
+On the robot, run this from the repository directory. Replace 404 with the status code you want to test.
 
 ```sh
-cat > /tmp/masterpi-curl-server.py <<'PY'
-import argparse
-import os
-import sys
-import time
-from http.server import HTTPServer
-
-sys.path.insert(0, os.getcwd())
-from command_server import JOINTS, make_handler
-from robot_kinematics import UnreachableCoordinateError
-
-parser = argparse.ArgumentParser()
-parser.add_argument('--mode', default='normal', choices=[
-    'normal', 'read-unavailable', 'read-invalid', 'ik-unavailable',
-    'fk-failure', 'write-failure', 'ik-failure', 'unreachable',
-    'read-timeout', 'write-timeout',
-])
-args = parser.parse_args()
-
-class FakeBoard:
-    def __init__(self):
-        self.positions = {servo: 1500 for servo in JOINTS.values()}
-
-    def pwm_servo_read_position(self, servo):
-        if args.mode == 'read-unavailable':
-            raise OSError('Simulated unavailable controller')
-        if args.mode == 'read-invalid':
-            return None
-        if args.mode == 'read-timeout':
-            time.sleep(30)
-        return self.positions[servo]
-
-    def pwm_servo_set_position(self, duration, positions):
-        if args.mode == 'write-failure':
-            raise RuntimeError('Simulated SDK write failure')
-        if args.mode == 'write-timeout':
-            time.sleep(30)
-        self.positions.update(positions)
-
-class FakeKinematics:
-    def read_position(self, pulses):
-        if args.mode == 'fk-failure':
-            raise ValueError('Simulated invalid kinematics')
-        return {'x': 0.0, 'y': 6.0, 'z': 18.0}
-
-    def move_to(self, coordinate, move_time_ms):
-        if args.mode == 'unreachable':
-            raise UnreachableCoordinateError('Simulated unreachable target')
-        if args.mode == 'ik-failure':
-            raise RuntimeError('Simulated IK execution failure')
-        time.sleep(move_time_ms / 1000)
-
-def load_kinematics(board):
-    if args.mode == 'ik-unavailable':
-        raise ImportError('Simulated missing SDK')
-    return FakeKinematics()
-
-with HTTPServer(('127.0.0.1', 8001), make_handler(
-    FakeBoard(), kinematics_factory=load_kinematics,
-)) as server:
-    print('Fake controller: http://127.0.0.1:8001; mode=' + args.mode, flush=True)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-PY
-python3 /tmp/masterpi-curl-server.py --mode normal
+python3 fake_command_server.py --status 404
 ```
 
-Keep Terminal 1 running. In Terminal 2:
-
-```sh
-BASE_URL='http://127.0.0.1:8001'
-```
-
-Run requests in Terminal 2. To change fault modes, press Ctrl+C in Terminal 1 and run the indicated launcher command from the repository directory. Restarting resets virtual PWM values to 1500 (0°). Fault modes affect only this temporary fake server.
-
-`-i` shows the HTTP status and headers; `-sS` hides progress while retaining connection errors. `--max-time 10` bounds the entire request. Data flags select POST automatically. Do not add `--fail` while learning: the examples display error bodies. A successful movement returns `204` with no JSON body, usually after three seconds.
+Every request to the fake server on port 8001 returns the selected HTTP status code.
 
 ## 2. Routes and status codes
 

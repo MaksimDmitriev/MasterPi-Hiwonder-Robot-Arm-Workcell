@@ -16,8 +16,12 @@ rsync -av --delete \
   --exclude ".git" \
   --exclude "tests" \
   --exclude ".gitignore" \
+  --exclude ".github" \
+  --exclude ".idea" \
+  --exclude "docs" \
+  --exclude ".DS_Store" \
   . \
-  pi@192.168.149.1:~/masterPi-Hiwonder-Robot-Arm-Workcell
+  pi@192.168.1.107:~/masterPi-Hiwonder-Robot-Arm-Workcell
 ```
 
 `--delete` removes destination files that no longer exist locally, except files
@@ -337,10 +341,9 @@ additional movement. Restart the server if the SDK remains blocked indefinitely.
 
 ## Test requests with curl on macOS
 
-See [the curl testing guide](docs/API-CURL.md) for every robot endpoint,
-successful responses, validation errors, and steps to reproduce each failure
-code. It includes a local fake-controller launcher so you can test limits,
-timeouts, and SDK failures on your Mac without moving the physical arm.
+See [the curl testing guide](docs/API-CURL.md) for the robot routes and request
+examples. Run `python3 fake_command_server.py --status 404` to test an HTTP status on
+your Mac without connecting to the robot.
 
 ## Validation
 
