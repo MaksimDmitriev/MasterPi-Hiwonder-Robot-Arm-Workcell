@@ -21,7 +21,7 @@ rsync -av --delete \
   --exclude "docs" \
   --exclude ".DS_Store" \
   . \
-  pi@192.168.1.107:~/masterPi-Hiwonder-Robot-Arm-Workcell
+  pi@192.168.149.1:~/masterPi-Hiwonder-Robot-Arm-Workcell
 ```
 
 `--delete` removes destination files that no longer exist locally, except files
