@@ -1,10 +1,22 @@
 # Test the MasterPi API with curl on macOS
 
-This guide covers the routes in `command_server.py`, their response codes, and reproducible failures. Start with the local fake controller below: it uses the real HTTP handlers without loading the robot SDK or connecting to hardware. Its PWM values are virtual and its XYZ response is a fixed fixture, not a kinematics simulation.
+This guide covers the routes in `command_server.py`, their response codes, and reproducible failures. The fake server uses the real HTTP handlers with a virtual controller. Its joint readings come from simulated PWM, and its XYZ reading starts at a preset value and tracks the last accepted XYZ target.
 
-## 1. Start a fake server on the robot
+## 1. Start the fake server
 
-On the robot, run this from the repository directory. Replace 404 with the status code you want to test.
+From the repository directory, run:
+
+```sh
+python3 fake_command_server.py
+```
+
+In a second terminal on the same machine, set the address for the curl examples:
+
+```sh
+BASE_URL='http://127.0.0.1:8001'
+```
+
+For the mobile app on another device, use the server machine's reachable IP address with port 8001. To return a fixed status for every request, restart the fake server with `--status`:
 
 ```sh
 python3 fake_command_server.py --status 404
@@ -76,7 +88,9 @@ curl -sS -i --max-time 10 "$BASE_URL/end-effector/position" \
   --data-binary '{"x":-5.5,"y":0,"z":18.25}'
 ```
 
-All three coordinates are required. The fake server accepts this in normal mode; physical reachability depends on the robot's installed IK SDK. Its fixed fake XYZ response does not change after this command.
+All three coordinates are required. The fake server waits three seconds, then
+reports the requested coordinates on `GET /state`. The real robot uses its
+installed IK SDK to check reachability and calculate the joint changes.
 
 ## 4. Validation failures → 400
 
@@ -173,7 +187,8 @@ curl -sS -i --max-time 10 "$BASE_URL/auto"
 ```
 
 Start returns `202` with the run ID. Poll `GET /auto` to see the last completed
-milestone and final status. While the cycle is `running` or `stopping`, another
+milestone and final status. Each simulated movement takes three seconds. While
+the cycle is `running` or `stopping`, another
 start returns `409` with `Auto mode is already running`, and manual movement
 requests return `409` with `Auto mode is running`.
 

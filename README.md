@@ -341,9 +341,11 @@ additional movement. Restart the server if the SDK remains blocked indefinitely.
 
 ## Test requests with curl on macOS
 
-See [the curl testing guide](docs/API-CURL.md) for the robot routes and request
-examples. Run `python3 fake_command_server.py --status 404` to test an HTTP status on
-your Mac without connecting to the robot.
+Run `python3 fake_command_server.py` from this repository to simulate the robot
+API on port 8001. Point the mobile app at port 8001 on the machine running the
+fake server. Each simulated movement takes three seconds, so the first complete
+Auto cycle takes about 54 seconds. Use `--status 404` to return an empty HTTP 404
+for every request. See the [curl testing guide](docs/API-CURL.md) for request examples.
 
 ## Validation
 
