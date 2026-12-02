@@ -20,6 +20,10 @@ STEP_PULSE = 50
 MIN_PULSE = 500
 MAX_PULSE = 2500
 CONTROLLER_TIMEOUT_SECONDS = 5.0
+JOG_LEASE_SECONDS = 1.0
+JOG_RETRY_SECONDS = 0.2
+JOG_PULSE_PER_SECOND = 250
+JOG_HOLD_SECONDS = 0.1
 JOINTS = {"J1": 1, "J3": 3, "J4": 4, "J5": 5, "J6": 6}
 LOGGER = logging.getLogger(__name__)
 
@@ -77,21 +81,32 @@ def joint_state(joint, pulse):
     }
 
 
+class JointJog:
+    def __init__(self, joint, jog_id):
+        self.joint = joint
+        self.jog_id = jog_id
+        self.expires = time.monotonic() + JOG_LEASE_SECONDS
+
+
 class RobotController:
     def __init__(self, board, timeout=CONTROLLER_TIMEOUT_SECONDS, kinematics_factory=None):
         self.board = board
         self.timeout = timeout
         self.lock = threading.Lock()
         self.deadline = 0
+        self.jog = None
         self.kinematics_factory = kinematics_factory or create_kinematics
         self.kinematics = None
 
-    def execute(self, operation, may_move=False, request_id="local"):
+    def execute(self, operation, may_move=False, request_id="local", allow_jog=False):
         # A stalled SDK call retains this lock. Never queue a movement that could
         # execute later after its HTTP request has already failed.
         if not self.lock.acquire(blocking=False):
             LOGGER.warning("Controller busy request_id=%s may_move=%s", request_id, may_move)
             raise APIError(503, "Controller is busy with a previous request")
+        if self.jog is not None and not allow_jog:
+            self.lock.release()
+            raise APIError(409, "Joint jog is active")
         self.deadline = time.monotonic() + self.timeout
         done = threading.Event()
         result = {}
@@ -169,6 +184,62 @@ class RobotController:
         )
         time.sleep(MOVE_DURATION_SECONDS)
 
+    def start_jog(self, joint, jog_id, direction):
+        if self.jog is not None:
+            raise APIError(409, "Joint jog is active")
+        current = self.read_pulse(joint)
+        target = MAX_PULSE if direction == "increase" else MIN_PULSE
+        if current == target:
+            raise APIError(409, "Joint angle limit reached")
+        self.check_deadline()
+        jog = JointJog(joint, jog_id)
+        self.jog = jog
+        # Arm the watchdog before writing because a failed write can have moved the joint.
+        self.schedule_jog_check(jog, JOG_LEASE_SECONDS)
+        duration = abs(target - current) / JOG_PULSE_PER_SECOND
+        self.board.pwm_servo_set_position(duration, [[JOINTS[joint], target]])
+
+    def refresh_jog(self, joint, jog_id):
+        jog = self.jog
+        if (jog is None or (jog.joint, jog.jog_id) != (joint, jog_id)
+                or time.monotonic() >= jog.expires):
+            raise APIError(409, "Joint jog is no longer active")
+        jog.expires = time.monotonic() + JOG_LEASE_SECONDS
+
+    def stop_jog(self, joint, jog_id):
+        jog = self.jog
+        if jog is None:
+            return
+        if (jog.joint, jog.jog_id) != (joint, jog_id):
+            raise APIError(409, "Joint jog is no longer active")
+        current = self.read_pulse(joint)
+        self.check_deadline()
+        self.board.pwm_servo_set_position(JOG_HOLD_SECONDS, [[JOINTS[joint], current]])
+        self.jog = None
+
+    def schedule_jog_check(self, jog, delay):
+        timer = threading.Timer(delay, self.check_jog_lease, args=(jog,))
+        timer.daemon = True
+        timer.start()
+
+    def check_jog_lease(self, jog):
+        def expire():
+            if self.jog is not jog:
+                return
+            remaining = jog.expires - time.monotonic()
+            if remaining > 0:
+                self.schedule_jog_check(jog, remaining)
+            else:
+                self.stop_jog(jog.joint, jog.jog_id)
+
+        if self.jog is not jog:
+            return
+        try:
+            self.execute(expire, may_move=True, request_id="jog-watchdog", allow_jog=True)
+        except Exception:
+            LOGGER.exception("Joint jog watchdog could not hold joint=%s", jog.joint)
+            self.schedule_jog_check(jog, JOG_RETRY_SECONDS)
+
     def set_angles(self, angles):
         positions = []
         for joint, angle in angles.items():
@@ -217,6 +288,8 @@ class AutoCycle:
         with self.lock:
             if self.run["status"] in AUTO_ACTIVE:
                 raise APIError(409, "Auto mode is already running")
+            if self.controller.jog is not None:
+                raise APIError(409, "Joint jog is active")
             if self.controller.lock.locked():
                 raise APIError(503, "Controller is busy with a previous request")
             self.run = {"run_id": request_id, "status": "running", "milestone": None}
@@ -340,9 +413,10 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
             self.end_headers()
             LOGGER.debug("HTTP response sent request_id=%s status=204 body=None", self.request_id)
 
-        def run_operation(self, operation, may_move=False, no_content=False):
+        def run_operation(self, operation, may_move=False, no_content=False, allow_jog=False):
             try:
-                payload = controller.execute(operation, may_move=may_move, request_id=self.request_id)
+                payload = controller.execute(operation, may_move=may_move, request_id=self.request_id,
+                                             allow_jog=allow_jog)
             except APIError as exc:
                 LOGGER.warning("Robot API error request_id=%s status=%s message=%s",
                                self.request_id, exc.status, exc, exc_info=exc.status >= 500)
@@ -367,15 +441,43 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
             else:
                 self.respond(404, {"error": "Use GET /state or GET /auto"})
 
+        def run_jog(self, joint, payload):
+            if not isinstance(payload, dict):
+                raise APIError(400, "Expected a joint jog object")
+            action, jog_id = payload.get("action"), payload.get("jog_id")
+            if not isinstance(jog_id, str) or not 1 <= len(jog_id) <= 64:
+                raise APIError(400, "Expected a jog_id")
+            if action == "start" and set(payload) == {"action", "jog_id", "direction"}:
+                direction = payload["direction"]
+                if direction not in ("increase", "decrease"):
+                    raise APIError(400, "Expected increase or decrease")
+
+                def start():
+                    # Auto cannot start while this controller operation owns the lock.
+                    if auto.status()["status"] in AUTO_ACTIVE:
+                        raise APIError(409, "Auto mode is running")
+                    controller.start_jog(joint, jog_id, direction)
+
+                self.run_operation(start, may_move=True, no_content=True, allow_jog=True)
+            elif action in ("keepalive", "stop") and set(payload) == {"action", "jog_id"}:
+                stopping = action == "stop"
+                update = controller.stop_jog if stopping else controller.refresh_jog
+                self.run_operation(lambda: update(joint, jog_id), may_move=stopping,
+                                   no_content=True, allow_jog=True)
+            else:
+                raise APIError(400, "Expected start, keepalive, or stop jog payload")
+
         def do_POST(self):
             path = self.path
             parts = path.split("/")
             is_step = (len(parts) == 4 and parts[1] == "joints"
                        and parts[2] in JOINTS and parts[3] == "step")
+            is_jog = (len(parts) == 4 and parts[1] == "joints"
+                      and parts[2] in JOINTS and parts[3] == "jog")
             is_angles = path == "/joints/angles"
             is_position = path == "/end-effector/position"
             is_auto = path in ("/auto", "/auto/stop")
-            if not (is_step or is_angles or is_position or is_auto):
+            if not (is_step or is_jog or is_angles or is_position or is_auto):
                 self.respond(404, {"error": "Unknown endpoint or joint"})
                 return
 
@@ -398,6 +500,9 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
                 return
             try:
                 payload = self.read_body()
+                if is_jog:
+                    self.run_jog(parts[2], payload)
+                    return
                 if is_step and payload not in ({"direction": "increase"}, {"direction": "decrease"}):
                     raise APIError(400, 'Expected {"direction":"increase"} or {"direction":"decrease"}')
                 if is_angles:

@@ -222,6 +222,22 @@ reported angles and XYZ after successful movement. The response acknowledges
 movement without verifying physical arrival. Requests execute serially; the
 controller lock prevents overlapping SDK access.
 
+## POST /joints/{joint}/jog
+
+Start a jog with `{"action":"start","jog_id":"unique-client-id","direction":"increase"}`
+(or `decrease`). The server writes the target at the corresponding joint limit at
+250 PWM units per second and returns 204 after dispatch. Use
+`{"action":"keepalive","jog_id":"unique-client-id"}` to renew the one-second lease
+while the control is held. The Android client renews it every 250 ms.
+
+On release, send `{"action":"stop","jog_id":"unique-client-id"}`. The robot reads
+that joint's current controller pulse and commands a hold at that pulse before
+returning 204. The watchdog performs the same operation if the lease expires.
+Hold uses a short 100 ms retarget. A stale ID cannot stop or renew another jog.
+Read `GET /state` after stop to refresh the displayed pose. The robot reserves
+the controller for the jog until hold succeeds. The watchdog depends on the
+controller accepting the read and hold writes.
+
 ## POST /joints/angles
 
 Set one or more joints to absolute angles, in degrees:
