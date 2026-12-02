@@ -323,11 +323,12 @@ Without `--fail`, an HTTP error such as `400` normally still gives curl exit cod
 
 ## 12. Use the physical robot
 
-Start `python3 command_server.py` on the robot as described in the README, then set Terminal 2 to the robot's reachable address:
+Start the HTTPS server and set the client variables as described in the
+[README](../README.md#start-the-https-server). Use the robot's actual IP and the
+public certificate of the CA that signed its server certificate.
 
 ```sh
-BASE_URL='http://192.168.149.1:8000'
-curl -sS -i --max-time 10 "$BASE_URL/state"
+curl --cacert "$ROBOT_CA_CERT" -sS -i --max-time 10 "$BASE_URL/state"
 ```
 
 POST movement examples now move the physical arm. Use the local fake server for limit/fault experiments. Do not deliberately disconnect hardware during motion to generate errors. After a real `500`, controller timeout, or client timeout, read state before deciding whether to retry: an SDK write already sent cannot be cancelled, and retrying a relative step could add another movement.

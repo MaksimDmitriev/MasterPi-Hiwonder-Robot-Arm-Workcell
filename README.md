@@ -1,4 +1,4 @@
-# Robot HTTP API
+# Robot HTTPS API
 
 Copy `command_server.py` and `set_home.py` into the same directory on the robot.
 The server uses the installed SDK at
@@ -54,15 +54,40 @@ Password:
 raspberrypi
 ```
 
-Run on the robot:
+## Start the HTTPS server
+
+Use a PEM server certificate whose subject alternative name includes the IP
+clients will use. Copy the certificate and its matching private key to
+`~/.masterpi-tls/` on the robot. Keep the private key readable only by the server
+user (`chmod 600 ~/.masterpi-tls/robot.key`). With a local CA, keep its signing key
+on the issuing computer and give clients only the public CA certificate
+(`root.crt`).
+
+Run on the robot, replacing the example IP with the one in the certificate.
 
 ```sh
 cd ~/masterPi-Hiwonder-Robot-Arm-Workcell
-python3 command_server.py
+ROBOT_IP=192.168.1.50
+python3 command_server.py --host "$ROBOT_IP" \
+  --tls-cert "$HOME/.masterpi-tls/robot.crt" \
+  --tls-key "$HOME/.masterpi-tls/robot.key"
 ```
 
-Use `--host 127.0.0.1` for robot-local access or `--port 8001` to change the port.
-The default is `0.0.0.0:8000`, with no authentication; use a trusted local network.
+`--tls-cert` points to the server certificate (with any intermediate certificates
+appended). `--tls-key` points to the matching server private key. Both paths are
+required. The default port is `8000`. HTTPS protects traffic in transit and
+verifies the server's identity. Command access is available to devices that can
+reach the API, so keep it on the trusted local network.
+
+On your client computer, set the robot address and the path to your local CA's
+public certificate. Use the same variables for the curl examples below.
+
+```sh
+ROBOT_IP=192.168.1.50
+ROBOT_CA_CERT="$HOME/masterpi-tls/root.crt"
+BASE_URL="https://${ROBOT_IP}:8000"
+```
+
 Stop with Ctrl+C. Running `set_home.py` separately still commands the saved home pose.
 
 ## Debugging failed readback
@@ -71,7 +96,9 @@ Run the server on the robot and capture its HTTP and PWM logs:
 
 ```sh
 cd ~/masterPi-Hiwonder-Robot-Arm-Workcell
-python3 -u command_server.py --log-level DEBUG 2>&1 | tee readback-debug.log
+python3 -u command_server.py --host "$ROBOT_IP" --log-level DEBUG \
+  --tls-cert "$HOME/.masterpi-tls/robot.crt" \
+  --tls-key "$HOME/.masterpi-tls/robot.key" 2>&1 | tee readback-debug.log
 ```
 
 Stop the existing server before starting this command, so port 8000 belongs to
@@ -79,16 +106,10 @@ the process whose logs you are watching. Deploy the updated `command_server.py`
 alongside `robot_kinematics.py` first. The default INFO level shows warnings and
 errors. Use DEBUG to include HTTP requests, responses, and PWM reads.
 
-Test readback without sending a movement command, first on the robot:
+From your client computer, test readback without sending a movement command.
 
 ```sh
-curl --noproxy '*' -v --max-time 10 http://127.0.0.1:8000/state
-```
-
-Then repeat from the computer on the robot network:
-
-```sh
-curl --noproxy '*' -v --max-time 10 http://192.168.149.1:8000/state
+curl --noproxy '*' --cacert "$ROBOT_CA_CERT" -v --max-time 10 "$BASE_URL/state"
 ```
 
 The mobile command sequence is `POST` → empty `204` acknowledgment → `GET /state`
@@ -112,9 +133,10 @@ the joint and servo ID before reading, then the pulse and elapsed time on succes
 The PWM worker thread is named `robot-<request_id>`.
 
 A 503 response body describes the controller error. A serialization failure returns
-a JSON 500 before success headers are sent. If robot-local curl succeeds but remote
-curl fails, verify the robot IP, port, and network path. For process exits, check
-the service supervisor logs. If the robot uses systemd, follow the unit's journal
+a JSON 500 before success headers are sent. If curl cannot connect, verify the
+robot IP, port, and network path. If certificate verification fails, check the
+IP in the certificate and the CA file. For process exits, check the supervisor
+logs. If the robot uses systemd, follow the unit's journal
 with `journalctl -u <unit-name> -f`.
 
 ## Joint identifiers and angles
@@ -145,10 +167,10 @@ servo command equivalent, not the opening angle between the gripper fingers.
 
 ## GET /state
 
-From a computer on the same network, replace `ROBOT_IP` with the robot's IP:
+From a computer on the same network, use the client variables from the server setup.
 
 ```sh
-curl --max-time 10 http://ROBOT_IP:8000/state
+curl --cacert "$ROBOT_CA_CERT" --max-time 10 "$BASE_URL/state"
 ```
 
 Example response (illustrative values):
@@ -187,7 +209,7 @@ Deploy mobile and robot together.
 Increase the base pulse by 50:
 
 ```sh
-curl --max-time 10 -X POST http://ROBOT_IP:8000/joints/J6/step \
+curl --cacert "$ROBOT_CA_CERT" --max-time 10 -X POST "$BASE_URL/joints/J6/step" \
   -H 'Content-Type: application/json' \
   -d '{"direction":"increase"}'
 ```
@@ -195,7 +217,7 @@ curl --max-time 10 -X POST http://ROBOT_IP:8000/joints/J6/step \
 Decrease the gripper pulse by 50:
 
 ```sh
-curl --max-time 10 -X POST http://ROBOT_IP:8000/joints/J1/step \
+curl --cacert "$ROBOT_CA_CERT" --max-time 10 -X POST "$BASE_URL/joints/J1/step" \
   -H 'Content-Type: application/json' \
   -d '{"direction":"decrease"}'
 ```
@@ -227,7 +249,7 @@ controller lock prevents overlapping SDK access.
 Set one or more joints to absolute angles, in degrees:
 
 ```sh
-curl --max-time 10 -i -X POST http://ROBOT_IP:8000/joints/angles \
+curl --cacert "$ROBOT_CA_CERT" --max-time 10 -i -X POST "$BASE_URL/joints/angles" \
   -H 'Content-Type: application/json' \
   -d '{"J1":12.5,"J3":23.5}'
 ```
@@ -279,9 +301,8 @@ the joints listed:
 | 18 | Return home | Home pose |
 
 ```sh
-BASE_URL='http://ROBOT_IP:8000'
-curl --max-time 10 -i -X POST "$BASE_URL/auto"
-curl --max-time 10 -i "$BASE_URL/auto"
+curl --cacert "$ROBOT_CA_CERT" --max-time 10 -i -X POST "$BASE_URL/auto"
+curl --cacert "$ROBOT_CA_CERT" --max-time 10 -i "$BASE_URL/auto"
 ```
 
 `POST /auto` needs no body and returns **202 Accepted** with a run ID. It
@@ -303,7 +324,7 @@ after the arm returns Home. A stopped or failed run retains its last milestone.
 To stop, send the run ID returned by Start:
 
 ```sh
-curl --max-time 10 -i -X POST "$BASE_URL/auto/stop" \
+curl --cacert "$ROBOT_CA_CERT" --max-time 10 -i -X POST "$BASE_URL/auto/stop" \
   -H 'Content-Type: application/json' -d '{"run_id":"7aab44cd12fe"}'
 ```
 
@@ -360,7 +381,7 @@ firmware. The implementation accepts an integer or a one-element list/tuple from
 ## Set end-effector position
 
 ```sh
-curl -X POST http://192.168.149.1:8000/end-effector/position \
+curl --cacert "$ROBOT_CA_CERT" -X POST "$BASE_URL/end-effector/position" \
   -H 'Content-Type: application/json' \
   -d '{"x":-5.5,"y":0,"z":18.25}'
 ```
