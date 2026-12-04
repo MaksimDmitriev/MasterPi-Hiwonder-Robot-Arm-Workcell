@@ -426,6 +426,47 @@ class CommandServerTests(unittest.TestCase):
         self.request('{"direction":"decrease"}')
         self.board.pwm_servo_set_position.assert_called_once_with(3.0, [[6, 500]])
 
+    def test_jog_acknowledges_start_and_holds_the_intermediate_pulse_on_release(self):
+        self.positions[6] = 1500
+        path = "/joints/J6/jog"
+        with patch.object(RobotController, "schedule_jog_check"):
+            self.assertEqual(self.request('{"action":"start","jog_id":"active","direction":"increase"}', path),
+                             (204, None))
+            self.assertEqual(self.request('{"direction":"decrease"}')[0], 409)
+            self.assertEqual(self.request(path="/auto")[0], 409)
+            self.assertEqual(self.request('{"action":"stop","jog_id":"stale"}', path)[0], 409)
+            self.assertEqual(self.request('{"action":"keepalive","jog_id":"active"}', path), (204, None))
+            self.positions[6] = 1750
+            stop = '{"action":"stop","jog_id":"active"}'
+            self.assertEqual(self.request(stop, path), (204, None))
+            self.assertEqual(self.request(stop, path), (204, None))
+        self.assertEqual(self.actions.mock_calls, [
+            call.move(4.0, [[6, 2500]]), call.move(0.1, [[6, 1750]]),
+        ])
+        self.assertEqual(self.request(path="/state", method="GET")[0], 200)
+
+    def test_jog_watchdog_holds_without_release_or_keepalive(self):
+        controller = RobotController(self.board)
+        self.positions[6] = 1500
+        with patch.object(controller, "schedule_jog_check") as schedule:
+            with patch("command_server.time.monotonic", return_value=10.0):
+                controller.execute(lambda: controller.start_jog("J6", "jog", "decrease"), allow_jog=True)
+            jog, delay = schedule.call_args.args
+            self.assertEqual(delay, 1.0)
+            with patch("command_server.time.monotonic", return_value=10.75):
+                controller.execute(lambda: controller.refresh_jog("J6", "jog"), allow_jog=True)
+            with patch("command_server.time.monotonic", return_value=11.0):
+                controller.check_jog_lease(jog)
+            self.assertEqual(schedule.call_args.args, (jog, 0.75))
+            self.positions[6] = 1062
+            with patch("command_server.time.monotonic", return_value=11.75):
+                controller.check_jog_lease(jog)
+            self.assertIsNone(controller.jog)
+            controller.check_jog_lease(jog)
+        self.assertEqual(self.actions.mock_calls, [
+            call.move(4.0, [[6, 500]]), call.move(0.1, [[6, 1062]]),
+        ])
+
     def test_step_near_limit_still_returns_empty_204(self):
         self.positions[6] = 2480
         self.assertEqual(self.request('{"direction":"increase"}'), (204, None))
