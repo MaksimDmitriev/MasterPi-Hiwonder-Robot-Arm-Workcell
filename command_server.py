@@ -1,9 +1,10 @@
-"""Read controller PWM state and execute HTTP robot commands serially."""
+"""Read controller PWM state and execute HTTPS robot commands serially."""
 
 import argparse
 import json
 import logging
 import math
+import ssl
 import sys
 import threading
 import time
@@ -20,6 +21,7 @@ STEP_PULSE = 50
 MIN_PULSE = 500
 MAX_PULSE = 2500
 CONTROLLER_TIMEOUT_SECONDS = 5.0
+TLS_HANDSHAKE_TIMEOUT_SECONDS = 5.0
 JOG_LEASE_SECONDS = 1.0
 JOG_RETRY_SECONDS = 0.2
 JOG_PULSE_PER_SECOND = 250
@@ -539,12 +541,40 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
     return CommandHandler
 
 
+class HTTPSCommandServer(HTTPServer):
+    def __init__(self, server_address, handler, tls_context):
+        self.tls_context = tls_context
+        super().__init__(server_address, handler)
+
+    def get_request(self):
+        connection, address = super().get_request()
+        try:
+            # The serial server must recover if a client never finishes TLS.
+            timeout = connection.gettimeout()
+            connection.settimeout(TLS_HANDSHAKE_TIMEOUT_SECONDS)
+            connection = self.tls_context.wrap_socket(connection, server_side=True)
+            connection.settimeout(timeout)
+        except OSError:
+            connection.close()
+            raise
+        return connection, address
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--log-level", choices=("DEBUG", "INFO", "WARNING", "ERROR"), default="INFO")
+    parser.add_argument("--tls-cert", required=True, help="Path to the robot's PEM certificate")
+    parser.add_argument("--tls-key", required=True, help="Path to the robot's PEM private key")
     args = parser.parse_args()
+
+    tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls_context.minimum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        tls_context.load_cert_chain(certfile=args.tls_cert, keyfile=args.tls_key)
+    except OSError as error:
+        parser.error(f"Could not load the TLS certificate or private key: {error}")
     handler = logging.StreamHandler()
     handler.addFilter(logging.Filter(LOGGER.name))
     logging.basicConfig(level=args.log_level,
@@ -559,8 +589,8 @@ def main():
         parser.error("Installed Board SDK does not support pwm_servo_read_position")
     board.enable_reception()
     # HTTP requests and all SDK reads/movements execute serially.
-    with HTTPServer((args.host, args.port), make_handler(board)) as server:
-        print("Listening on http://{}:{} (Ctrl+C to stop)".format(
+    with HTTPSCommandServer((args.host, args.port), make_handler(board), tls_context) as server:
+        print("Listening on https://{}:{} (Ctrl+C to stop)".format(
             *server.server_address), flush=True)
         try:
             server.serve_forever()

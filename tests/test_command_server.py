@@ -1,12 +1,76 @@
 import http.client
 import json
+import shutil
+import socket
+import ssl
+import subprocess
+import tempfile
 import threading
 import unittest
 from http.server import HTTPServer
+from pathlib import Path
 from unittest.mock import Mock, call, patch
 
-from command_server import APIError, JOINTS, RobotController, make_handler
+from command_server import APIError, HTTPSCommandServer, JOINTS, RobotController, make_handler
 from robot_kinematics import ArmCoordinate, UnreachableCoordinateError
+
+
+@unittest.skipUnless(shutil.which("openssl"), "requires OpenSSL to generate a test certificate")
+class HTTPSCommandServerTests(unittest.TestCase):
+    def test_verified_state_request_after_incomplete_tls_and_plain_http(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cert = Path(directory) / "robot.crt"
+            key = Path(directory) / "robot.key"
+            subprocess.run(
+                [
+                    "openssl", "req", "-new", "-x509", "-nodes",
+                    "-newkey", "rsa:2048", "-sha256", "-days", "1",
+                    "-subj", "/CN=MasterPi test",
+                    "-addext", "subjectAltName=IP:127.0.0.1",
+                    "-keyout", str(key), "-out", str(cert),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server_context.load_cert_chain(cert, key)
+            client_context = ssl.create_default_context(cafile=cert)
+            board = Mock()
+            board.pwm_servo_read_position.return_value = 1500
+            kinematics = Mock()
+            kinematics.read_position.return_value = {"x": 0.0, "y": 6.0, "z": 18.0}
+            handler = make_handler(board, kinematics_factory=lambda _: kinematics)
+
+            with HTTPSCommandServer(("127.0.0.1", 0), handler, server_context) as server:
+                thread = threading.Thread(target=server.serve_forever)
+                thread.start()
+                try:
+                    with patch("command_server.TLS_HANDSHAKE_TIMEOUT_SECONDS", 0.1):
+                        with socket.create_connection(server.server_address, timeout=2) as stalled:
+                            self.assertEqual(stalled.recv(1), b"")
+
+                    plain = http.client.HTTPConnection(*server.server_address, timeout=2)
+                    try:
+                        with self.assertRaises((ConnectionError, http.client.RemoteDisconnected)):
+                            plain.request("GET", "/state")
+                            plain.getresponse()
+                    finally:
+                        plain.close()
+                    board.pwm_servo_read_position.assert_not_called()
+
+                    secure = http.client.HTTPSConnection(
+                        *server.server_address, timeout=2, context=client_context,
+                    )
+                    try:
+                        secure.request("GET", "/state")
+                        with secure.getresponse() as response:
+                            self.assertEqual(response.status, 200)
+                            self.assertIn("joints", json.load(response))
+                    finally:
+                        secure.close()
+                finally:
+                    server.shutdown()
+                    thread.join()
 
 
 class CommandServerTests(unittest.TestCase):
