@@ -63,6 +63,19 @@ user (`chmod 600 ~/.masterpi-tls/robot.key`). With a local CA, keep its signing 
 on the issuing computer and give clients only the public CA certificate
 (`root.crt`).
 
+In the Android app, open **Settings → Robot pairing** and copy the displayed
+SHA-256 hash. On the robot, create `~/.masterpi-tls/paired-phones.json` with a
+label and hash for each phone, for example:
+
+```json
+{
+  "Maksim's phone": "<64 lowercase hex characters from Settings>"
+}
+```
+
+Restart the robot server after adding or removing a pairing. Replacing a
+phone's hash revokes its old token. Pair two phones with separate hashes.
+
 Run on the robot, replacing the example IP with the one in the certificate.
 
 ```sh
@@ -70,14 +83,19 @@ cd ~/masterPi-Hiwonder-Robot-Arm-Workcell
 ROBOT_IP=192.168.1.50
 python3 command_server.py --host "$ROBOT_IP" \
   --tls-cert "$HOME/.masterpi-tls/robot.crt" \
-  --tls-key "$HOME/.masterpi-tls/robot.key"
+  --tls-key "$HOME/.masterpi-tls/robot.key" \
+  --token-hashes "$HOME/.masterpi-tls/paired-phones.json"
 ```
 
 `--tls-cert` points to the server certificate (with any intermediate certificates
-appended). `--tls-key` points to the matching server private key. Both paths are
-required. The default port is `8000`. HTTPS protects traffic in transit and
-verifies the server's identity. Command access is available to devices that can
-reach the API, so keep it on the trusted local network.
+appended). `--tls-key` points to the matching server private key. The three
+files are required. The default port is `8000`.
+
+The app sends its bearer token on each request. On startup and on **Connect**,
+it calls `POST /control/claim`. Another paired phone can take control when the
+robot is idle. During motion, jogging, or an Auto run, it receives `409` and the
+current pairing retains control. A paired phone can read status. Its movement
+commands receive `403` whenever it no longer owns control.
 
 On your client computer, set the robot address and the path to your local CA's
 public certificate. Use the same variables for the curl examples below.
@@ -87,6 +105,10 @@ ROBOT_IP=192.168.1.50
 ROBOT_CA_CERT="$HOME/masterpi-tls/root.crt"
 BASE_URL="https://${ROBOT_IP}:8000"
 ```
+
+For the curl examples, use a separately registered test token as described in
+[the physical robot section of the curl guide](docs/API-CURL.md#12-use-the-physical-robot).
+Claim control once before sending commands.
 
 Stop with Ctrl+C. Running `set_home.py` separately still commands the saved home pose.
 
@@ -98,7 +120,8 @@ Run the server on the robot and capture its HTTP and PWM logs:
 cd ~/masterPi-Hiwonder-Robot-Arm-Workcell
 python3 -u command_server.py --host "$ROBOT_IP" --log-level DEBUG \
   --tls-cert "$HOME/.masterpi-tls/robot.crt" \
-  --tls-key "$HOME/.masterpi-tls/robot.key" 2>&1 | tee readback-debug.log
+  --tls-key "$HOME/.masterpi-tls/robot.key" \
+  --token-hashes "$HOME/.masterpi-tls/paired-phones.json" 2>&1 | tee readback-debug.log
 ```
 
 Stop the existing server before starting this command, so port 8000 belongs to
@@ -109,7 +132,7 @@ errors. Use DEBUG to include HTTP requests, responses, and PWM reads.
 From your client computer, test readback without sending a movement command.
 
 ```sh
-curl --noproxy '*' --cacert "$ROBOT_CA_CERT" -v --max-time 10 "$BASE_URL/state"
+curl --noproxy '*' --cacert "$ROBOT_CA_CERT" -H "Authorization: Bearer $ROBOT_TOKEN" --max-time 10 "$BASE_URL/state"
 ```
 
 The mobile command sequence is `POST` → empty `204` acknowledgment → `GET /state`
@@ -170,7 +193,7 @@ servo command equivalent, not the opening angle between the gripper fingers.
 From a computer on the same network, use the client variables from the server setup.
 
 ```sh
-curl --cacert "$ROBOT_CA_CERT" --max-time 10 "$BASE_URL/state"
+curl --cacert "$ROBOT_CA_CERT" -H "Authorization: Bearer $ROBOT_TOKEN" --max-time 10 "$BASE_URL/state"
 ```
 
 Example response (illustrative values):
@@ -209,7 +232,7 @@ Deploy mobile and robot together.
 Increase the base pulse by 50:
 
 ```sh
-curl --cacert "$ROBOT_CA_CERT" --max-time 10 -X POST "$BASE_URL/joints/J6/step" \
+curl --cacert "$ROBOT_CA_CERT" -H "Authorization: Bearer $ROBOT_TOKEN" --max-time 10 -X POST "$BASE_URL/joints/J6/step" \
   -H 'Content-Type: application/json' \
   -d '{"direction":"increase"}'
 ```
@@ -217,7 +240,7 @@ curl --cacert "$ROBOT_CA_CERT" --max-time 10 -X POST "$BASE_URL/joints/J6/step" 
 Decrease the gripper pulse by 50:
 
 ```sh
-curl --cacert "$ROBOT_CA_CERT" --max-time 10 -X POST "$BASE_URL/joints/J1/step" \
+curl --cacert "$ROBOT_CA_CERT" -H "Authorization: Bearer $ROBOT_TOKEN" --max-time 10 -X POST "$BASE_URL/joints/J1/step" \
   -H 'Content-Type: application/json' \
   -d '{"direction":"decrease"}'
 ```
@@ -265,7 +288,7 @@ controller accepting the read and hold writes.
 Set one or more joints to absolute angles, in degrees:
 
 ```sh
-curl --cacert "$ROBOT_CA_CERT" --max-time 10 -i -X POST "$BASE_URL/joints/angles" \
+curl --cacert "$ROBOT_CA_CERT" -H "Authorization: Bearer $ROBOT_TOKEN" --max-time 10 -i -X POST "$BASE_URL/joints/angles" \
   -H 'Content-Type: application/json' \
   -d '{"J1":12.5,"J3":23.5}'
 ```
@@ -317,8 +340,8 @@ the joints listed:
 | 18 | Return home | Home pose |
 
 ```sh
-curl --cacert "$ROBOT_CA_CERT" --max-time 10 -i -X POST "$BASE_URL/auto"
-curl --cacert "$ROBOT_CA_CERT" --max-time 10 -i "$BASE_URL/auto"
+curl --cacert "$ROBOT_CA_CERT" -H "Authorization: Bearer $ROBOT_TOKEN" --max-time 10 -i -X POST "$BASE_URL/auto"
+curl --cacert "$ROBOT_CA_CERT" -H "Authorization: Bearer $ROBOT_TOKEN" --max-time 10 -i "$BASE_URL/auto"
 ```
 
 `POST /auto` needs no body and returns **202 Accepted** with a run ID. It
@@ -340,7 +363,7 @@ after the arm returns Home. A stopped or failed run retains its last milestone.
 To stop, send the run ID returned by Start:
 
 ```sh
-curl --cacert "$ROBOT_CA_CERT" --max-time 10 -i -X POST "$BASE_URL/auto/stop" \
+curl --cacert "$ROBOT_CA_CERT" -H "Authorization: Bearer $ROBOT_TOKEN" --max-time 10 -i -X POST "$BASE_URL/auto/stop" \
   -H 'Content-Type: application/json' -d '{"run_id":"7aab44cd12fe"}'
 ```
 
@@ -397,7 +420,7 @@ firmware. The implementation accepts an integer or a one-element list/tuple from
 ## Set end-effector position
 
 ```sh
-curl --cacert "$ROBOT_CA_CERT" -X POST "$BASE_URL/end-effector/position" \
+curl --cacert "$ROBOT_CA_CERT" -H "Authorization: Bearer $ROBOT_TOKEN" -X POST "$BASE_URL/end-effector/position" \
   -H 'Content-Type: application/json' \
   -d '{"x":-5.5,"y":0,"z":18.25}'
 ```

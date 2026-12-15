@@ -1,6 +1,6 @@
 # Test the MasterPi API with curl on macOS
 
-This guide covers the routes in `command_server.py`, their response codes, and reproducible failures. Start with the local fake controller below: it uses the real HTTP handlers without loading the robot SDK or connecting to hardware. Its PWM values are virtual and its XYZ response is a fixed fixture, not a kinematics simulation.
+This guide covers the routes in `command_server.py`, their response codes, and reproducible failures. The local fake server returns a configurable status. The real request and response examples apply to the HTTPS server.
 
 ## 1. Start a fake server on the robot
 
@@ -16,7 +16,9 @@ Every request to the fake server on port 8001 returns the selected HTTP status c
 
 | Request | Success | Failures implemented for that route |
 | --- | --- | --- |
-| `GET /state` | `200`, angles and XYZ | `503` for controller/kinematics failure or timeout; unexpected exceptions can yield `500` |
+| `GET /control` | `200`, whether this paired phone owns control | — |
+| `POST /control/claim` | `204`, control granted to this pairing | `409` when the robot is busy |
+| `GET /state` | `200`, angles, XYZ, and `has_control` | `503` for controller/kinematics failure or timeout; unexpected exceptions can yield `500` |
 | `POST /joints/{joint}/step` | `204`, empty | `400`, `404` (unknown joint), `408`, `409`, `500`, `503` |
 | `POST /joints/angles` | `204`, empty | `400`, `408`, `409`, `500`, `503` |
 | `POST /end-effector/position` | `204`, empty | `400`, `408`, `409`, `422`, `500`, `503` |
@@ -26,7 +28,7 @@ Every request to the fake server on port 8001 returns the selected HTTP status c
 | Unknown GET/POST path | — | `404` |
 | Unimplemented method such as PUT | — | `501` from Python's base handler, with an HTML error body |
 
-Normal API errors have the shape `{"error":"description"}`. There is no authentication, so no implemented `401`/`403` scenario. Oversized request bodies return `400`, not `413`; invalid values use `400`, not `422`. Here `422` specifically means that an XYZ target has no inverse-kinematics solution. Unsupported HTTP methods return `501`, not `405`. No route creates a resource with `201`.
+Normal API errors have the shape `{"error":"description"}`. The HTTPS server requires a registered bearer token and returns `401` for missing or invalid credentials. Commands from a paired phone that does not own control return `403`. Oversized request bodies return `400`, not `413`; invalid values use `400`, not `422`. Here `422` specifically means that an XYZ target has no inverse-kinematics solution. Unsupported HTTP methods return `501`, not `405`. No route creates a resource with `201`.
 
 ## 3. Successful requests (normal mode)
 
@@ -325,11 +327,27 @@ Without `--fail`, an HTTP error such as `400` normally still gives curl exit cod
 
 Start the HTTPS server and set the client variables as described in the
 [README](../README.md#start-the-https-server). Use the robot's actual IP and the
-public certificate of the CA that signed its server certificate.
+public certificate of the CA that signed its server certificate. For curl,
+generate a separate test token and add the printed hash to the robot’s pairing
+file. Restart the server to load it.
 
 ```sh
-curl --cacert "$ROBOT_CA_CERT" -sS -i --max-time 10 "$BASE_URL/state"
+ROBOT_TOKEN="$(openssl rand -hex 32)"
+printf %s "$ROBOT_TOKEN" | openssl dgst -sha256
 ```
+
+Use the token from the same shell session. Keep the token out of logs.
+
+```sh
+curl --cacert "$ROBOT_CA_CERT" -H "Authorization: Bearer $ROBOT_TOKEN" \
+  -sS -i --max-time 10 "$BASE_URL/state"
+
+curl --cacert "$ROBOT_CA_CERT" -H "Authorization: Bearer $ROBOT_TOKEN" \
+  -sS -i --max-time 10 -X POST "$BASE_URL/control/claim"
+```
+
+Use the same CA and Authorization options for the other HTTPS requests in this
+guide.
 
 POST movement examples now move the physical arm. Use the local fake server for limit/fault experiments. Do not deliberately disconnect hardware during motion to generate errors. After a real `500`, controller timeout, or client timeout, read state before deciding whether to retry: an SDK write already sent cannot be cancelled, and retrying a relative step could add another movement.
 

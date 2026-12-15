@@ -1,15 +1,18 @@
 """Read controller PWM state and execute HTTPS robot commands serially."""
 
 import argparse
+import hashlib
+import hmac
 import json
 import logging
 import math
+import re
 import ssl
 import sys
 import threading
 import time
 import uuid
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import NamedTuple, Optional
 
 from robot_kinematics import ArmCoordinate, UnreachableCoordinateError
@@ -28,6 +31,8 @@ JOG_PULSE_PER_SECOND = 250
 JOG_HOLD_SECONDS = 0.1
 JOINTS = {"J1": 1, "J3": 3, "J4": 4, "J5": 5, "J6": 6}
 LOGGER = logging.getLogger(__name__)
+TOKEN_PATTERN = re.compile(r"[0-9a-f]{64}")
+TAKEOVER_BUSY = "Robot is busy. Try connecting again when it stops."
 
 
 class AutoStep(NamedTuple):
@@ -97,6 +102,7 @@ class RobotController:
         self.lock = threading.Lock()
         self.deadline = 0
         self.jog = None
+        self.jog_settles_at = 0
         self.kinematics_factory = kinematics_factory or create_kinematics
         self.kinematics = None
 
@@ -217,6 +223,7 @@ class RobotController:
         current = self.read_pulse(joint)
         self.check_deadline()
         self.board.pwm_servo_set_position(JOG_HOLD_SECONDS, [[JOINTS[joint], current]])
+        self.jog_settles_at = time.monotonic() + JOG_HOLD_SECONDS
         self.jog = None
 
     def schedule_jog_check(self, jog, delay):
@@ -329,9 +336,22 @@ class AutoCycle:
             self.run["status"] = "completed"
 
 
-def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematics_factory=None):
+def load_token_hashes(path):
+    with open(path, encoding="utf-8") as config:
+        pairings = json.load(config)
+    if (not isinstance(pairings, dict) or not pairings or
+            any(not isinstance(digest, str) or not TOKEN_PATTERN.fullmatch(digest)
+                for digest in pairings.values()) or len(set(pairings.values())) != len(pairings)):
+        raise ValueError("Expected a nonempty JSON map of phone labels to distinct lowercase SHA-256 digests")
+    return tuple(pairings.values())
+
+
+def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematics_factory=None,
+                 token_hashes=None):
     controller = RobotController(board, controller_timeout, kinematics_factory)
     auto = AutoCycle(controller)
+    command_lock = threading.Lock()
+    active_controller = None
 
     class CommandHandler(BaseHTTPRequestHandler):
         timeout = 5
@@ -370,6 +390,8 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
             self.response_started = True
             super().send_response(code, message)
             self.send_header("X-Request-ID", self.request_id)
+            if code == 401:
+                self.send_header("WWW-Authenticate", "Bearer")
             # This HTTP/1.0 handler closes after one request. Tell pooled clients
             # before they try to reuse the command socket for immediate readback.
             self.send_header("Connection", "close")
@@ -435,13 +457,49 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
                 else:
                     self.respond(200, payload)
 
+        def authenticate(self):
+            credentials = self.headers.get_all("Authorization", [])
+            if len(credentials) == 1:
+                scheme, _, token = credentials[0].partition(" ")
+                if scheme.lower() == "bearer" and TOKEN_PATTERN.fullmatch(token):
+                    digest = hashlib.sha256(token.encode("ascii")).hexdigest()
+                    for registered in token_hashes:
+                        if hmac.compare_digest(digest, registered):
+                            return registered
+            self.respond(401, {"error": "Phone is not paired with this robot"})
+
+        def claim_control(self, pairing):
+            nonlocal active_controller
+            if active_controller == pairing:
+                return
+            if not controller.lock.acquire(blocking=False):
+                raise APIError(409, TAKEOVER_BUSY)
+            try:
+                if (controller.jog is not None or time.monotonic() < controller.jog_settles_at
+                        or auto.status()["status"] in AUTO_ACTIVE):
+                    raise APIError(409, TAKEOVER_BUSY)
+                active_controller = pairing
+            finally:
+                controller.lock.release()
+
         def do_GET(self):
+            pairing = self.authenticate() if token_hashes is not None else None
+            if token_hashes is not None and pairing is None:
+                return
             if self.path == "/state":
-                self.run_operation(controller.state)
+                def read_state():
+                    state = controller.state()
+                    if token_hashes is not None:
+                        state["has_control"] = pairing == active_controller
+                    return state
+
+                self.run_operation(read_state)
+            elif self.path == "/control" and token_hashes is not None:
+                self.respond(200, {"has_control": pairing == active_controller})
             elif self.path == "/auto":
                 self.respond(200, auto.status())
             else:
-                self.respond(404, {"error": "Use GET /state or GET /auto"})
+                self.respond(404, {"error": "Unknown endpoint"})
 
         def run_jog(self, joint, payload):
             if not isinstance(payload, dict):
@@ -470,6 +528,31 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
                 raise APIError(400, "Expected start, keepalive, or stop jog payload")
 
         def do_POST(self):
+            if token_hashes is None:
+                self.run_command()
+                return
+            pairing = self.authenticate()
+            if pairing is None:
+                return
+            claiming = self.path == "/control/claim"
+            # The command gate covers authorization through dispatch, including Auto start.
+            if not command_lock.acquire(blocking=False):
+                self.respond(409, {"error": TAKEOVER_BUSY if claiming else "Robot is busy"})
+                return
+            try:
+                if claiming:
+                    self.claim_control(pairing)
+                    self.respond_no_content()
+                elif pairing == active_controller:
+                    self.run_command()
+                else:
+                    self.respond(403, {"error": "This phone does not have control. Connect to take control."})
+            except APIError as exc:
+                self.respond(exc.status, {"error": str(exc)})
+            finally:
+                command_lock.release()
+
+        def run_command(self):
             path = self.path
             parts = path.split("/")
             is_step = (len(parts) == 4 and parts[1] == "joints"
@@ -541,7 +624,7 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
     return CommandHandler
 
 
-class HTTPSCommandServer(HTTPServer):
+class HTTPSCommandServer(ThreadingHTTPServer):
     def __init__(self, server_address, handler, tls_context):
         self.tls_context = tls_context
         super().__init__(server_address, handler)
@@ -549,7 +632,7 @@ class HTTPSCommandServer(HTTPServer):
     def get_request(self):
         connection, address = super().get_request()
         try:
-            # The serial server must recover if a client never finishes TLS.
+            # Limit how long a client can stall the TLS accept loop.
             timeout = connection.gettimeout()
             connection.settimeout(TLS_HANDSHAKE_TIMEOUT_SECONDS)
             connection = self.tls_context.wrap_socket(connection, server_side=True)
@@ -567,7 +650,12 @@ def main():
     parser.add_argument("--log-level", choices=("DEBUG", "INFO", "WARNING", "ERROR"), default="INFO")
     parser.add_argument("--tls-cert", required=True, help="Path to the robot's PEM certificate")
     parser.add_argument("--tls-key", required=True, help="Path to the robot's PEM private key")
+    parser.add_argument("--token-hashes", required=True, help="Path to the JSON file of paired phone token hashes")
     args = parser.parse_args()
+    try:
+        token_hashes = load_token_hashes(args.token_hashes)
+    except (OSError, ValueError) as error:
+        parser.error(f"Could not load paired phone token hashes: {error}")
 
     tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls_context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -588,8 +676,9 @@ def main():
     if not callable(getattr(board, "pwm_servo_read_position", None)):
         parser.error("Installed Board SDK does not support pwm_servo_read_position")
     board.enable_reception()
-    # HTTP requests and all SDK reads/movements execute serially.
-    with HTTPSCommandServer((args.host, args.port), make_handler(board), tls_context) as server:
+    # HTTP can report conflicts while the controller serializes SDK operations.
+    handler = make_handler(board, token_hashes=token_hashes)
+    with HTTPSCommandServer((args.host, args.port), handler, tls_context) as server:
         print("Listening on https://{}:{} (Ctrl+C to stop)".format(
             *server.server_address), flush=True)
         try:
