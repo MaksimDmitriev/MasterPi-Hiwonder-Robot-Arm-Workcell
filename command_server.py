@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import NamedTuple, Optional
 
 from robot_kinematics import ArmCoordinate, UnreachableCoordinateError
@@ -32,6 +33,7 @@ JOG_HOLD_SECONDS = 0.1
 JOINTS = {"J1": 1, "J3": 3, "J4": 4, "J5": 5, "J6": 6}
 LOGGER = logging.getLogger(__name__)
 TOKEN_PATTERN = re.compile(r"[0-9a-f]{64}")
+PAIRED_PHONES_PATH = Path("~/.masterpi-tls/paired-phones.json")
 
 TAKEOVER_BUSY = "Robot is busy. Try connecting again when it stops."
 PHONE_NOT_PAIRED = "Phone is not paired with this robot"
@@ -524,18 +526,25 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
 
         def do_GET(self):
             pairing = self.authenticate() if token_hashes is not None else None
-            if token_hashes is not None and pairing is None:
-                return
+            if token_hashes is not None:
+                if pairing is None:
+                    return
+                if pairing != active_controller:
+                    self.respond(403, {"error": CONTROL_REQUIRED})
+                    return
             if self.path == "/state":
                 def read_state():
+                    # A claim may have completed before this read acquired the controller lock.
+                    if token_hashes is not None and pairing != active_controller:
+                        raise APIError(403, CONTROL_REQUIRED)
                     state = controller.state()
                     if token_hashes is not None:
-                        state["has_control"] = pairing == active_controller
+                        state["has_control"] = True
                     return state
 
                 self.run_operation(read_state)
             elif self.path == "/control" and token_hashes is not None:
-                self.respond(200, {"has_control": pairing == active_controller})
+                self.respond(200, {"has_control": True})
             elif self.path == "/auto":
                 self.respond(200, auto.status())
             else:
@@ -690,12 +699,11 @@ def main():
     parser.add_argument("--log-level", choices=("DEBUG", "INFO", "WARNING", "ERROR"), default="INFO")
     parser.add_argument("--tls-cert", required=True, help="Path to the robot's PEM certificate")
     parser.add_argument("--tls-key", required=True, help="Path to the robot's PEM private key")
-    parser.add_argument("--token-hashes", required=True, help="Path to the JSON file of paired phone token hashes")
     args = parser.parse_args()
     try:
-        token_hashes = load_token_hashes(args.token_hashes)
-    except (OSError, ValueError) as error:
-        parser.error(f"Could not load paired phone token hashes: {error}")
+        token_hashes = load_token_hashes(PAIRED_PHONES_PATH.expanduser())
+    except (OSError, RuntimeError, ValueError) as error:
+        parser.error(f"Could not load paired phone token hashes from {PAIRED_PHONES_PATH}: {error}")
 
     tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls_context.minimum_version = ssl.TLSVersion.TLSv1_2

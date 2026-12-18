@@ -64,12 +64,15 @@ on the issuing computer and give clients only the public CA certificate
 (`root.crt`).
 
 In the Android app, open **Settings → Robot pairing** and copy the displayed
-SHA-256 hash. On the robot, create `~/.masterpi-tls/paired-phones.json` with a
-label and hash for each phone, for example:
+SHA-256 hash. The server reads `~/.masterpi-tls/paired-phones.json` from the
+home directory of the user running it. Create the file on the robot and replace
+the example values with the hashes shown in the app. Use a unique label and a
+distinct lowercase hash for each phone.
 
 ```json
 {
-  "Maksim's phone": "<64 lowercase hex characters from Settings>"
+  "Primary phone": "1111111111111111111111111111111111111111111111111111111111111111",
+  "Backup phone": "2222222222222222222222222222222222222222222222222222222222222222"
 }
 ```
 
@@ -83,8 +86,7 @@ cd ~/masterPi-Hiwonder-Robot-Arm-Workcell
 ROBOT_IP=192.168.1.50
 python3 command_server.py --host "$ROBOT_IP" \
   --tls-cert "$HOME/.masterpi-tls/robot.crt" \
-  --tls-key "$HOME/.masterpi-tls/robot.key" \
-  --token-hashes "$HOME/.masterpi-tls/paired-phones.json"
+  --tls-key "$HOME/.masterpi-tls/robot.key"
 ```
 
 `--tls-cert` points to the server certificate (with any intermediate certificates
@@ -94,8 +96,9 @@ files are required. The default port is `8000`.
 The app sends its bearer token on each request. On startup and on **Connect**,
 it calls `POST /control/claim`. Another paired phone can take control when the
 robot is idle. During motion, jogging, or an Auto run, it receives `409` and the
-current pairing retains control. A paired phone can read status. Its movement
-commands receive `403` whenever it no longer owns control.
+current pairing retains control. After a successful takeover, the previous
+phone receives `403` on status reads and commands. It can tap **Connect** to
+claim control again.
 
 On your client computer, set the robot address and the path to your local CA's
 public certificate. Use the same variables for the curl examples below.
@@ -120,8 +123,7 @@ Run the server on the robot and capture its HTTP and PWM logs:
 cd ~/masterPi-Hiwonder-Robot-Arm-Workcell
 python3 -u command_server.py --host "$ROBOT_IP" --log-level DEBUG \
   --tls-cert "$HOME/.masterpi-tls/robot.crt" \
-  --tls-key "$HOME/.masterpi-tls/robot.key" \
-  --token-hashes "$HOME/.masterpi-tls/paired-phones.json" 2>&1 | tee readback-debug.log
+  --tls-key "$HOME/.masterpi-tls/robot.key" 2>&1 | tee readback-debug.log
 ```
 
 Stop the existing server before starting this command, so port 8000 belongs to

@@ -16,7 +16,7 @@ Every request to the fake server on port 8001 returns the selected HTTP status c
 
 | Request | Success | Failures implemented for that route |
 | --- | --- | --- |
-| `GET /control` | `200`, whether this paired phone owns control | — |
+| `GET /control` | `200`, `{"has_control":true}` for the current owner | `403` when the paired phone lacks control |
 | `POST /control/claim` | `204`, control granted to this pairing | `409` when the robot is busy |
 | `GET /state` | `200`, angles, XYZ, and `has_control` | `503` for controller/kinematics failure or timeout; unexpected exceptions can yield `500` |
 | `POST /joints/{joint}/step` | `204`, empty | `400`, `404` (unknown joint), `408`, `409`, `500`, `503` |
@@ -28,7 +28,7 @@ Every request to the fake server on port 8001 returns the selected HTTP status c
 | Unknown GET/POST path | — | `404` |
 | Unimplemented method such as PUT | — | `501` from Python's base handler, with an HTML error body |
 
-Normal API errors have the shape `{"error":"description"}`. The HTTPS server requires a registered bearer token and returns `401` for missing or invalid credentials. Commands from a paired phone that does not own control return `403`. Oversized request bodies return `400`, not `413`; invalid values use `400`, not `422`. Here `422` specifically means that an XYZ target has no inverse-kinematics solution. Unsupported HTTP methods return `501`, not `405`. No route creates a resource with `201`.
+Normal API errors have the shape `{"error":"description"}`. The HTTPS server requires a registered bearer token and returns `401` for missing or invalid credentials. A paired phone needs control to read status or send commands. Those requests return `403` if the phone lacks control. Oversized request bodies return `400`, not `413`; invalid values use `400`, not `422`. Here `422` specifically means that an XYZ target has no inverse-kinematics solution. Unsupported HTTP methods return `501`, not `405`. No route creates a resource with `201`.
 
 ## 3. Successful requests (normal mode)
 
@@ -340,10 +340,10 @@ Use the token from the same shell session. Keep the token out of logs.
 
 ```sh
 curl --cacert "$ROBOT_CA_CERT" -H "Authorization: Bearer $ROBOT_TOKEN" \
-  -sS -i --max-time 10 "$BASE_URL/state"
+  -sS -i --max-time 10 -X POST "$BASE_URL/control/claim"
 
 curl --cacert "$ROBOT_CA_CERT" -H "Authorization: Bearer $ROBOT_TOKEN" \
-  -sS -i --max-time 10 -X POST "$BASE_URL/control/claim"
+  -sS -i --max-time 10 "$BASE_URL/state"
 ```
 
 Use the same CA and Authorization options for the other HTTPS requests in this

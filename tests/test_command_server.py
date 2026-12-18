@@ -70,6 +70,10 @@ class HTTPSCommandServerTests(unittest.TestCase):
                             self.assertEqual(response.status, 401)
                             self.assertEqual(response.getheader("WWW-Authenticate"), "Bearer")
                             response.read()
+                        secure.request("POST", "/control/claim", headers={"Authorization": "Bearer " + token})
+                        with secure.getresponse() as response:
+                            self.assertEqual(response.status, 204)
+                            response.read()
                         secure.request("GET", "/state", headers={"Authorization": "Bearer " + token})
                         with secure.getresponse() as response:
                             self.assertEqual(response.status, 200)
@@ -118,7 +122,7 @@ class ExclusiveControlTests(unittest.TestCase):
         finally:
             connection.close()
 
-    def test_only_last_claimant_can_command_motion(self):
+    def test_only_last_claimant_can_read_status_or_send_commands(self):
         self.assertEqual(self.request(None)[0], 401)
         self.assertEqual(self.request("c" * 64)[0], 401)
         self.assertEqual(self.request(self.phone_a, "/auto")[0], 403)
@@ -128,9 +132,16 @@ class ExclusiveControlTests(unittest.TestCase):
                      "/end-effector/position", "/auto", "/auto/stop"):
             with self.subTest(path=path):
                 self.assertEqual(self.request(self.phone_a, path)[0], 403)
-        self.assertFalse(self.request(self.phone_a, "/state", "GET")[1]["has_control"])
+        for path in ("/state", "/control", "/auto"):
+            with self.subTest(path=path):
+                self.assertEqual(self.request(self.phone_a, path, "GET")[0], 403)
+        self.board.pwm_servo_read_position.assert_not_called()
         self.assertTrue(self.request(self.phone_b, "/control", "GET")[1]["has_control"])
+        self.assertTrue(self.request(self.phone_b, "/state", "GET")[1]["has_control"])
+        self.assertEqual(self.request(self.phone_b, "/auto", "GET")[0], 200)
         self.board.pwm_servo_set_position.assert_not_called()
+        self.assertEqual(self.request(self.phone_a), (204, None))
+        self.assertEqual(self.request(self.phone_b, "/control", "GET")[0], 403)
 
     def test_takeover_is_rejected_while_motion_is_in_progress(self):
         moving = threading.Event()
