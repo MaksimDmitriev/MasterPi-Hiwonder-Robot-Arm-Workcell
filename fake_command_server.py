@@ -19,6 +19,7 @@ class StatusHandler(BaseHTTPRequestHandler):
 
     def respond(self):
         self.send_response(self.status)
+        self.send_header("Content-Length", "0")
         self.send_header("Connection", "close")
         self.end_headers()
 

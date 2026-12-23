@@ -1,3 +1,4 @@
+import hashlib
 import http.client
 import json
 import shutil
@@ -7,11 +8,11 @@ import subprocess
 import tempfile
 import threading
 import unittest
-from http.server import HTTPServer
+from http.server import HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
-from command_server import APIError, HTTPSCommandServer, JOINTS, RobotController, make_handler
+from command_server import APIError, HTTPSCommandServer, JOINTS, RobotController, load_token_hashes, make_handler
 from robot_kinematics import ArmCoordinate, UnreachableCoordinateError
 
 
@@ -39,7 +40,9 @@ class HTTPSCommandServerTests(unittest.TestCase):
             board.pwm_servo_read_position.return_value = 1500
             kinematics = Mock()
             kinematics.read_position.return_value = {"x": 0.0, "y": 6.0, "z": 18.0}
-            handler = make_handler(board, kinematics_factory=lambda _: kinematics)
+            token = "a" * 64
+            handler = make_handler(board, kinematics_factory=lambda _: kinematics,
+                                   token_hashes=(hashlib.sha256(token.encode("ascii")).hexdigest(),))
 
             with HTTPSCommandServer(("127.0.0.1", 0), handler, server_context) as server:
                 thread = threading.Thread(target=server.serve_forever)
@@ -64,6 +67,15 @@ class HTTPSCommandServerTests(unittest.TestCase):
                     try:
                         secure.request("GET", "/state")
                         with secure.getresponse() as response:
+                            self.assertEqual(response.status, 401)
+                            self.assertEqual(response.getheader("WWW-Authenticate"), "Bearer")
+                            response.read()
+                        secure.request("POST", "/control/claim", headers={"Authorization": "Bearer " + token})
+                        with secure.getresponse() as response:
+                            self.assertEqual(response.status, 204)
+                            response.read()
+                        secure.request("GET", "/state", headers={"Authorization": "Bearer " + token})
+                        with secure.getresponse() as response:
                             self.assertEqual(response.status, 200)
                             self.assertIn("joints", json.load(response))
                     finally:
@@ -71,6 +83,113 @@ class HTTPSCommandServerTests(unittest.TestCase):
                 finally:
                     server.shutdown()
                     thread.join()
+
+
+class ExclusiveControlTests(unittest.TestCase):
+    phone_a = "a" * 64
+    phone_b = "b" * 64
+
+    def setUp(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "paired-phones.json"
+            config.write_text(json.dumps({
+                "Phone A": hashlib.sha256(self.phone_a.encode("ascii")).hexdigest(),
+                "Phone B": hashlib.sha256(self.phone_b.encode("ascii")).hexdigest(),
+            }))
+            token_hashes = load_token_hashes(config)
+        self.board = Mock()
+        self.board.pwm_servo_read_position.return_value = 1500
+        kinematics = Mock()
+        kinematics.read_position.return_value = {"x": 0, "y": 6, "z": 18}
+        handler = make_handler(self.board, kinematics_factory=lambda _: kinematics,
+                               token_hashes=token_hashes)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def request(self, token, path="/control/claim", method="POST", body=None):
+        headers = {"Content-Type": "application/json"}
+        if token is not None:
+            headers["Authorization"] = "Bearer " + token
+        connection = http.client.HTTPConnection(*self.server.server_address, timeout=3)
+        try:
+            connection.request(method, path, body, headers)
+            response = connection.getresponse()
+            payload = response.read()
+            return response.status, json.loads(payload) if payload else None
+        finally:
+            connection.close()
+
+    def test_only_last_claimant_can_read_status_or_send_commands(self):
+        self.assertEqual(self.request(None)[0], 401)
+        self.assertEqual(self.request("c" * 64)[0], 401)
+        self.assertEqual(self.request(self.phone_a, "/auto")[0], 403)
+        self.assertEqual(self.request(self.phone_a), (204, None))
+        self.assertEqual(self.request(self.phone_b), (204, None))
+        for path in ("/joints/J6/step", "/joints/J6/jog", "/joints/angles",
+                     "/end-effector/position", "/auto", "/auto/stop"):
+            with self.subTest(path=path):
+                self.assertEqual(self.request(self.phone_a, path)[0], 403)
+        for path in ("/state", "/control", "/auto"):
+            with self.subTest(path=path):
+                self.assertEqual(self.request(self.phone_a, path, "GET")[0], 403)
+        self.board.pwm_servo_read_position.assert_not_called()
+        self.assertTrue(self.request(self.phone_b, "/control", "GET")[1]["has_control"])
+        self.assertTrue(self.request(self.phone_b, "/state", "GET")[1]["has_control"])
+        self.assertEqual(self.request(self.phone_b, "/auto", "GET")[0], 200)
+        self.board.pwm_servo_set_position.assert_not_called()
+        self.assertEqual(self.request(self.phone_a), (204, None))
+        self.assertEqual(self.request(self.phone_b, "/control", "GET")[0], 403)
+
+    def test_takeover_is_rejected_while_motion_is_in_progress(self):
+        moving = threading.Event()
+        finish = threading.Event()
+        self.assertEqual(self.request(self.phone_a)[0], 204)
+        responses = []
+        command = threading.Thread(target=lambda: responses.append(self.request(
+            self.phone_a, "/joints/J6/step", body='{"direction":"increase"}',
+        )))
+        with patch("command_server.time.sleep", side_effect=lambda _: (moving.set(), finish.wait(3))):
+            command.start()
+            try:
+                self.assertTrue(moving.wait(2))
+                self.assertEqual(self.request(self.phone_b), (
+                    409, {"error": "Robot is busy. Try connecting again when it stops."},
+                ))
+            finally:
+                finish.set()
+                command.join()
+        self.assertEqual(responses, [(204, None)])
+        self.assertTrue(self.request(self.phone_a, "/state", "GET")[1]["has_control"])
+        self.assertEqual(self.request(self.phone_b)[0], 204)
+
+    def test_takeover_is_rejected_while_auto_is_stopping(self):
+        finish = threading.Event()
+        self.assertEqual(self.request(self.phone_a)[0], 204)
+        # Pause the Auto worker outside a movement so the run state is the busy signal.
+        with patch("command_server.AutoCycle.run_steps", side_effect=lambda _: finish.wait(3)):
+            status, run = self.request(self.phone_a, "/auto")
+            try:
+                self.assertEqual(status, 202)
+                self.assertEqual(self.request(self.phone_b)[0], 409)
+                status, run = self.request(self.phone_a, "/auto/stop", body=json.dumps({"run_id": run["run_id"]}))
+                self.assertEqual((status, run["status"]), (200, "stopping"))
+                self.assertEqual(self.request(self.phone_b)[0], 409)
+                self.assertTrue(self.request(self.phone_a, "/control", "GET")[1]["has_control"])
+            finally:
+                finish.set()
+
+    def test_takeover_is_rejected_between_jog_requests(self):
+        jog = {"action": "start", "jog_id": "test-jog", "direction": "increase"}
+        self.assertEqual(self.request(self.phone_a)[0], 204)
+        try:
+            self.assertEqual(self.request(self.phone_a, "/joints/J6/jog", body=json.dumps(jog))[0], 204)
+            self.assertEqual(self.request(self.phone_b)[0], 409)
+        finally:
+            self.request(self.phone_a, "/joints/J6/jog", body='{"action":"stop","jog_id":"test-jog"}')
+        self.assertTrue(self.request(self.phone_a, "/state", "GET")[1]["has_control"])
 
 
 class CommandServerTests(unittest.TestCase):

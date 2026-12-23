@@ -1,15 +1,19 @@
 """Read controller PWM state and execute HTTPS robot commands serially."""
 
 import argparse
+import hashlib
+import hmac
 import json
 import logging
 import math
+import re
 import ssl
 import sys
 import threading
 import time
 import uuid
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import NamedTuple, Optional
 
 from robot_kinematics import ArmCoordinate, UnreachableCoordinateError
@@ -28,6 +32,46 @@ JOG_PULSE_PER_SECOND = 250
 JOG_HOLD_SECONDS = 0.1
 JOINTS = {"J1": 1, "J3": 3, "J4": 4, "J5": 5, "J6": 6}
 LOGGER = logging.getLogger(__name__)
+TOKEN_PATTERN = re.compile(r"[0-9a-f]{64}")
+PAIRED_PHONES_PATH = Path("~/.masterpi-tls/paired-phones.json")
+
+TAKEOVER_BUSY = "Robot is busy. Try connecting again when it stops."
+PHONE_NOT_PAIRED = "Phone is not paired with this robot"
+CONTROL_REQUIRED = "This phone does not have control. Connect to take control."
+ROBOT_BUSY = "Robot is busy"
+CONTROLLER_BUSY = "Controller is busy with a previous request"
+CONTROLLER_TIMED_OUT = "Controller request timed out"
+MOVEMENT_MAY_HAVE_BEEN_SENT = "; movement may have been sent. Read state before retrying"
+POSITION_READ_FAILED = "Could not read controller position for {joint}"
+INVALID_CONTROLLER_POSITION = "No valid controller position for {joint}"
+END_EFFECTOR_READ_FAILED = "Could not calculate end effector position from controller PWM"
+JOINT_LIMIT_REACHED = "Joint angle limit reached"
+JOG_ACTIVE = "Joint jog is active"
+JOG_NOT_ACTIVE = "Joint jog is no longer active"
+KINEMATICS_LOAD_FAILED = "Could not load MasterPi inverse kinematics"
+END_EFFECTOR_UNREACHABLE = "End effector coordinate is unreachable"
+AUTO_ALREADY_RUNNING = "Auto mode is already running"
+AUTO_RUNNING = "Auto mode is running"
+AUTO_RUN_NOT_CURRENT = "Auto run is no longer current"
+AUTO_MOVEMENT_FAILED = "Controller movement failed"
+AUTO_STEP_FAILED = "Step {step} ({name}): {detail}"
+REQUEST_FAILED = "Robot request failed"
+RESPONSE_SERIALIZATION_ERROR_BODY = b'{"error":"Could not serialize robot response"}'
+UNSUPPORTED_TRANSFER_ENCODING = "Transfer-Encoding is not supported"
+INVALID_BODY_LENGTH = "Request body must be between 1 and 4096 bytes"
+BODY_READ_TIMED_OUT = "Could not read request body in time"
+UNKNOWN_ENDPOINT = "Unknown endpoint"
+UNKNOWN_ENDPOINT_OR_JOINT = "Unknown endpoint or joint"
+INVALID_JOG_OBJECT = "Expected a joint jog object"
+MISSING_JOG_ID = "Expected a jog_id"
+INVALID_JOG_DIRECTION = "Expected increase or decrease"
+INVALID_JOG_PAYLOAD = "Expected start, keepalive, or stop jog payload"
+MISSING_RUN_ID = "Expected a run_id"
+INVALID_STEP_PAYLOAD = 'Expected {"direction":"increase"} or {"direction":"decrease"}'
+INVALID_ANGLE_MAP = "Expected a nonempty map of J1, J3, J4, J5, J6 to angles"
+INVALID_JOINT_ANGLE = "{joint} angle must be a finite number from -90 to 90"
+INVALID_POSITION_PAYLOAD = 'Expected {"x": number, "y": number, "z": number}'
+INVALID_POSITION_AXIS = "{axis} must be a finite number"
 
 
 class AutoStep(NamedTuple):
@@ -97,6 +141,7 @@ class RobotController:
         self.lock = threading.Lock()
         self.deadline = 0
         self.jog = None
+        self.jog_settles_at = 0
         self.kinematics_factory = kinematics_factory or create_kinematics
         self.kinematics = None
 
@@ -105,10 +150,10 @@ class RobotController:
         # execute later after its HTTP request has already failed.
         if not self.lock.acquire(blocking=False):
             LOGGER.warning("Controller busy request_id=%s may_move=%s", request_id, may_move)
-            raise APIError(503, "Controller is busy with a previous request")
+            raise APIError(503, CONTROLLER_BUSY)
         if self.jog is not None and not allow_jog:
             self.lock.release()
-            raise APIError(409, "Joint jog is active")
+            raise APIError(409, JOG_ACTIVE)
         self.deadline = time.monotonic() + self.timeout
         done = threading.Event()
         result = {}
@@ -127,9 +172,9 @@ class RobotController:
             LOGGER.error("Controller timeout request_id=%s timeout_seconds=%s may_move=%s; "
                          "worker retains lock until SDK call finishes",
                          request_id, self.timeout, may_move)
-            message = "Controller request timed out"
+            message = CONTROLLER_TIMED_OUT
             if may_move:
-                message += "; movement may have been sent. Read state before retrying"
+                message += MOVEMENT_MAY_HAVE_BEEN_SENT
             raise APIError(503, message)
         if "error" in result:
             raise result["error"]
@@ -137,7 +182,7 @@ class RobotController:
 
     def check_deadline(self):
         if time.monotonic() >= self.deadline:
-            raise APIError(503, "Controller request timed out")
+            raise APIError(503, CONTROLLER_TIMED_OUT)
 
     def read_pulse(self, joint):
         self.check_deadline()
@@ -146,12 +191,12 @@ class RobotController:
         try:
             value = self.board.pwm_servo_read_position(JOINTS[joint])
         except Exception as exc:
-            raise APIError(503, "Could not read controller position for " + joint) from exc
+            raise APIError(503, POSITION_READ_FAILED.format(joint=joint)) from exc
         # SDK versions may return a scalar or a one-element list/tuple.
         if isinstance(value, (list, tuple)) and len(value) == 1:
             value = value[0]
         if type(value) is not int or not MIN_PULSE <= value <= MAX_PULSE:
-            raise APIError(503, "No valid controller position for " + joint)
+            raise APIError(503, INVALID_CONTROLLER_POSITION.format(joint=joint))
         LOGGER.debug("PWM read completed joint=%s pulse=%s elapsed_ms=%.1f",
                      joint, value, (time.monotonic() - started) * 1000)
         return value
@@ -165,7 +210,7 @@ class RobotController:
                 {JOINTS[joint]: pulse for joint, pulse in pulses.items() if joint != "J1"}
             )
         except Exception as exc:
-            raise APIError(503, "Could not calculate end effector position from controller PWM") from exc
+            raise APIError(503, END_EFFECTOR_READ_FAILED) from exc
         self.check_deadline()
         return {
             "joints": {joint: joint_state(joint, pulse)["angle_degrees"]
@@ -179,7 +224,7 @@ class RobotController:
         change = STEP_PULSE if direction == "increase" else -STEP_PULSE
         target = max(MIN_PULSE, min(MAX_PULSE, previous + change))
         if target == previous:
-            raise APIError(409, "Joint angle limit reached")
+            raise APIError(409, JOINT_LIMIT_REACHED)
         self.check_deadline()
         self.board.pwm_servo_set_position(
             MOVE_DURATION_SECONDS, [[JOINTS[joint], target]],
@@ -188,11 +233,11 @@ class RobotController:
 
     def start_jog(self, joint, jog_id, direction):
         if self.jog is not None:
-            raise APIError(409, "Joint jog is active")
+            raise APIError(409, JOG_ACTIVE)
         current = self.read_pulse(joint)
         target = MAX_PULSE if direction == "increase" else MIN_PULSE
         if current == target:
-            raise APIError(409, "Joint angle limit reached")
+            raise APIError(409, JOINT_LIMIT_REACHED)
         self.check_deadline()
         jog = JointJog(joint, jog_id)
         self.jog = jog
@@ -205,7 +250,7 @@ class RobotController:
         jog = self.jog
         if (jog is None or (jog.joint, jog.jog_id) != (joint, jog_id)
                 or time.monotonic() >= jog.expires):
-            raise APIError(409, "Joint jog is no longer active")
+            raise APIError(409, JOG_NOT_ACTIVE)
         jog.expires = time.monotonic() + JOG_LEASE_SECONDS
 
     def stop_jog(self, joint, jog_id):
@@ -213,10 +258,11 @@ class RobotController:
         if jog is None:
             return
         if (jog.joint, jog.jog_id) != (joint, jog_id):
-            raise APIError(409, "Joint jog is no longer active")
+            raise APIError(409, JOG_NOT_ACTIVE)
         current = self.read_pulse(joint)
         self.check_deadline()
         self.board.pwm_servo_set_position(JOG_HOLD_SECONDS, [[JOINTS[joint], current]])
+        self.jog_settles_at = time.monotonic() + JOG_HOLD_SECONDS
         self.jog = None
 
     def schedule_jog_check(self, jog, delay):
@@ -260,7 +306,7 @@ class RobotController:
             try:
                 self.kinematics = self.kinematics_factory(self.board)
             except Exception as exc:
-                raise APIError(503, "Could not load MasterPi inverse kinematics") from exc
+                raise APIError(503, KINEMATICS_LOAD_FAILED) from exc
         self.check_deadline()
         return self.kinematics
 
@@ -272,7 +318,7 @@ class RobotController:
                 move_time_ms=MOVE_DURATION_MS,
             )
         except UnreachableCoordinateError as exc:
-            raise APIError(422, "End effector coordinate is unreachable") from exc
+            raise APIError(422, END_EFFECTOR_UNREACHABLE) from exc
 
 
 
@@ -289,11 +335,11 @@ class AutoCycle:
     def start(self, request_id):
         with self.lock:
             if self.run["status"] in AUTO_ACTIVE:
-                raise APIError(409, "Auto mode is already running")
+                raise APIError(409, AUTO_ALREADY_RUNNING)
             if self.controller.jog is not None:
-                raise APIError(409, "Joint jog is active")
+                raise APIError(409, JOG_ACTIVE)
             if self.controller.lock.locked():
-                raise APIError(503, "Controller is busy with a previous request")
+                raise APIError(503, CONTROLLER_BUSY)
             self.run = {"run_id": request_id, "status": "running", "milestone": None}
             threading.Thread(target=self.run_steps, args=(request_id,), daemon=True,
                              name="auto-" + request_id).start()
@@ -302,7 +348,7 @@ class AutoCycle:
     def stop(self, run_id):
         with self.lock:
             if self.run["run_id"] != run_id:
-                raise APIError(409, "Auto run is no longer current")
+                raise APIError(409, AUTO_RUN_NOT_CURRENT)
             if self.run["status"] == "running":
                 self.run["status"] = "stopping"
             return self.run.copy()
@@ -318,9 +364,12 @@ class AutoCycle:
                                         request_id=f"{request_id}-{step}")
             except Exception as exc:
                 LOGGER.exception("Auto run_id=%s failed at step=%d name=%s", request_id, step, name)
-                detail = str(exc) if isinstance(exc, APIError) else "Controller movement failed"
+                detail = str(exc) if isinstance(exc, APIError) else AUTO_MOVEMENT_FAILED
                 with self.lock:
-                    self.run.update(status="failed", error=f"Step {step} ({name}): {detail}")
+                    self.run.update(
+                        status="failed",
+                        error=AUTO_STEP_FAILED.format(step=step, name=name, detail=detail),
+                    )
                 return
             if milestone is not None:
                 with self.lock:
@@ -329,9 +378,22 @@ class AutoCycle:
             self.run["status"] = "completed"
 
 
-def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematics_factory=None):
+def load_token_hashes(path):
+    with open(path, encoding="utf-8") as config:
+        pairings = json.load(config)
+    if (not isinstance(pairings, dict) or not pairings or
+            any(not isinstance(digest, str) or not TOKEN_PATTERN.fullmatch(digest)
+                for digest in pairings.values()) or len(set(pairings.values())) != len(pairings)):
+        raise ValueError("Expected a nonempty JSON map of phone labels to distinct lowercase SHA-256 digests")
+    return tuple(pairings.values())
+
+
+def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematics_factory=None,
+                 token_hashes=None):
     controller = RobotController(board, controller_timeout, kinematics_factory)
     auto = AutoCycle(controller)
+    command_lock = threading.Lock()
+    active_controller = None
 
     class CommandHandler(BaseHTTPRequestHandler):
         timeout = 5
@@ -348,7 +410,7 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
                 self.close_connection = True
                 if not self.response_started and hasattr(self, "request_version"):
                     try:
-                        self.respond(500, {"error": "Robot request failed"})
+                        self.respond(500, {"error": REQUEST_FAILED})
                     except OSError:
                         pass
 
@@ -370,6 +432,8 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
             self.response_started = True
             super().send_response(code, message)
             self.send_header("X-Request-ID", self.request_id)
+            if code == 401:
+                self.send_header("WWW-Authenticate", "Bearer")
             # This HTTP/1.0 handler closes after one request. Tell pooled clients
             # before they try to reuse the command socket for immediate readback.
             self.send_header("Connection", "close")
@@ -384,7 +448,7 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
                 LOGGER.exception("Response JSON serialization failed request_id=%s status=%s",
                                  self.request_id, status)
                 status = 500
-                body = b'{"error":"Could not serialize robot response"}'
+                body = RESPONSE_SERIALIZATION_ERROR_BODY
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Cache-Control", "no-store")
@@ -397,16 +461,16 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
         def read_body(self):
             try:
                 if self.headers.get("Transfer-Encoding") is not None:
-                    raise ValueError("Transfer-Encoding is not supported")
+                    raise ValueError(UNSUPPORTED_TRANSFER_ENCODING)
                 length = int(self.headers.get("Content-Length", "0"))
                 if not 0 < length <= 4096:
-                    raise ValueError("Request body must be between 1 and 4096 bytes")
+                    raise ValueError(INVALID_BODY_LENGTH)
                 self.request_body = self.rfile.read(length)
                 return json.loads(self.request_body)
             except (ValueError, UnicodeDecodeError) as exc:
                 raise APIError(400, str(exc)) from exc
             except OSError as exc:
-                raise APIError(408, "Could not read request body in time") from exc
+                raise APIError(408, BODY_READ_TIMED_OUT) from exc
 
         def respond_no_content(self):
             self.send_response(204)
@@ -425,9 +489,9 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
                 self.respond(exc.status, {"error": str(exc)})
             except Exception:
                 LOGGER.exception("Robot request failed request_id=%s", self.request_id)
-                message = "Robot request failed"
+                message = REQUEST_FAILED
                 if may_move:
-                    message += "; movement may have been sent. Read state before retrying"
+                    message += MOVEMENT_MAY_HAVE_BEEN_SENT
                 self.respond(500, {"error": message})
             else:
                 if no_content:
@@ -435,29 +499,72 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
                 else:
                     self.respond(200, payload)
 
+        def authenticate(self):
+            credentials = self.headers.get_all("Authorization", [])
+            if len(credentials) == 1:
+                scheme, _, token = credentials[0].partition(" ")
+                if scheme.lower() == "bearer" and TOKEN_PATTERN.fullmatch(token):
+                    digest = hashlib.sha256(token.encode("ascii")).hexdigest()
+                    for registered in token_hashes:
+                        if hmac.compare_digest(digest, registered):
+                            return registered
+            self.respond(401, {"error": PHONE_NOT_PAIRED})
+
+        def claim_control(self, pairing):
+            nonlocal active_controller
+            if active_controller == pairing:
+                return
+            if not controller.lock.acquire(blocking=False):
+                raise APIError(409, TAKEOVER_BUSY)
+            try:
+                if (controller.jog is not None or time.monotonic() < controller.jog_settles_at
+                        or auto.status()["status"] in AUTO_ACTIVE):
+                    raise APIError(409, TAKEOVER_BUSY)
+                active_controller = pairing
+            finally:
+                controller.lock.release()
+
         def do_GET(self):
+            pairing = self.authenticate() if token_hashes is not None else None
+            if token_hashes is not None:
+                if pairing is None:
+                    return
+                if pairing != active_controller:
+                    self.respond(403, {"error": CONTROL_REQUIRED})
+                    return
             if self.path == "/state":
-                self.run_operation(controller.state)
+                def read_state():
+                    # A claim may have completed before this read acquired the controller lock.
+                    if token_hashes is not None and pairing != active_controller:
+                        raise APIError(403, CONTROL_REQUIRED)
+                    state = controller.state()
+                    if token_hashes is not None:
+                        state["has_control"] = True
+                    return state
+
+                self.run_operation(read_state)
+            elif self.path == "/control" and token_hashes is not None:
+                self.respond(200, {"has_control": True})
             elif self.path == "/auto":
                 self.respond(200, auto.status())
             else:
-                self.respond(404, {"error": "Use GET /state or GET /auto"})
+                self.respond(404, {"error": UNKNOWN_ENDPOINT})
 
         def run_jog(self, joint, payload):
             if not isinstance(payload, dict):
-                raise APIError(400, "Expected a joint jog object")
+                raise APIError(400, INVALID_JOG_OBJECT)
             action, jog_id = payload.get("action"), payload.get("jog_id")
             if not isinstance(jog_id, str) or not 1 <= len(jog_id) <= 64:
-                raise APIError(400, "Expected a jog_id")
+                raise APIError(400, MISSING_JOG_ID)
             if action == "start" and set(payload) == {"action", "jog_id", "direction"}:
                 direction = payload["direction"]
                 if direction not in ("increase", "decrease"):
-                    raise APIError(400, "Expected increase or decrease")
+                    raise APIError(400, INVALID_JOG_DIRECTION)
 
                 def start():
                     # Auto cannot start while this controller operation owns the lock.
                     if auto.status()["status"] in AUTO_ACTIVE:
-                        raise APIError(409, "Auto mode is running")
+                        raise APIError(409, AUTO_RUNNING)
                     controller.start_jog(joint, jog_id, direction)
 
                 self.run_operation(start, may_move=True, no_content=True, allow_jog=True)
@@ -467,9 +574,34 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
                 self.run_operation(lambda: update(joint, jog_id), may_move=stopping,
                                    no_content=True, allow_jog=True)
             else:
-                raise APIError(400, "Expected start, keepalive, or stop jog payload")
+                raise APIError(400, INVALID_JOG_PAYLOAD)
 
         def do_POST(self):
+            if token_hashes is None:
+                self.run_command()
+                return
+            pairing = self.authenticate()
+            if pairing is None:
+                return
+            claiming = self.path == "/control/claim"
+            # The command gate covers authorization through dispatch, including Auto start.
+            if not command_lock.acquire(blocking=False):
+                self.respond(409, {"error": TAKEOVER_BUSY if claiming else ROBOT_BUSY})
+                return
+            try:
+                if claiming:
+                    self.claim_control(pairing)
+                    self.respond_no_content()
+                elif pairing == active_controller:
+                    self.run_command()
+                else:
+                    self.respond(403, {"error": CONTROL_REQUIRED})
+            except APIError as exc:
+                self.respond(exc.status, {"error": str(exc)})
+            finally:
+                command_lock.release()
+
+        def run_command(self):
             path = self.path
             parts = path.split("/")
             is_step = (len(parts) == 4 and parts[1] == "joints"
@@ -480,7 +612,7 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
             is_position = path == "/end-effector/position"
             is_auto = path in ("/auto", "/auto/stop")
             if not (is_step or is_jog or is_angles or is_position or is_auto):
-                self.respond(404, {"error": "Unknown endpoint or joint"})
+                self.respond(404, {"error": UNKNOWN_ENDPOINT_OR_JOINT})
                 return
 
             if is_auto:
@@ -491,14 +623,14 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
                         payload = self.read_body()
                         run_id = payload.get("run_id") if isinstance(payload, dict) else None
                         if not isinstance(run_id, str) or not run_id:
-                            raise APIError(400, "Expected a run_id")
+                            raise APIError(400, MISSING_RUN_ID)
                         self.respond(200, auto.stop(run_id))
                 except APIError as exc:
                     self.respond(exc.status, {"error": str(exc)})
                 return
 
             if auto.status()["status"] in AUTO_ACTIVE:
-                self.respond(409, {"error": "Auto mode is running"})
+                self.respond(409, {"error": AUTO_RUNNING})
                 return
             try:
                 payload = self.read_body()
@@ -506,18 +638,18 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
                     self.run_jog(parts[2], payload)
                     return
                 if is_step and payload not in ({"direction": "increase"}, {"direction": "decrease"}):
-                    raise APIError(400, 'Expected {"direction":"increase"} or {"direction":"decrease"}')
+                    raise APIError(400, INVALID_STEP_PAYLOAD)
                 if is_angles:
                     if not isinstance(payload, dict) or not payload or not set(payload) <= set(JOINTS):
-                        raise APIError(400, "Expected a nonempty map of J1, J3, J4, J5, J6 to angles")
+                        raise APIError(400, INVALID_ANGLE_MAP)
                     for joint, angle in payload.items():
                         if type(angle) not in (int, float) or not -90 <= angle <= 90:
-                            raise APIError(400, joint + " angle must be a finite number from -90 to 90")
+                            raise APIError(400, INVALID_JOINT_ANGLE.format(joint=joint))
                         if not math.isfinite(angle):
-                            raise APIError(400, joint + " angle must be a finite number from -90 to 90")
+                            raise APIError(400, INVALID_JOINT_ANGLE.format(joint=joint))
                 if is_position:
                     if not isinstance(payload, dict) or set(payload) != {"x", "y", "z"}:
-                        raise APIError(400, 'Expected {"x": number, "y": number, "z": number}')
+                        raise APIError(400, INVALID_POSITION_PAYLOAD)
                     for axis in ("x", "y", "z"):
                         value = payload[axis]
                         try:
@@ -525,7 +657,7 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
                         except OverflowError:
                             valid = False
                         if not valid:
-                            raise APIError(400, axis + " must be a finite number")
+                            raise APIError(400, INVALID_POSITION_AXIS.format(axis=axis))
             except APIError as exc:
                 self.respond(exc.status, {"error": str(exc)})
                 return
@@ -541,7 +673,7 @@ def make_handler(board, controller_timeout=CONTROLLER_TIMEOUT_SECONDS, kinematic
     return CommandHandler
 
 
-class HTTPSCommandServer(HTTPServer):
+class HTTPSCommandServer(ThreadingHTTPServer):
     def __init__(self, server_address, handler, tls_context):
         self.tls_context = tls_context
         super().__init__(server_address, handler)
@@ -549,7 +681,7 @@ class HTTPSCommandServer(HTTPServer):
     def get_request(self):
         connection, address = super().get_request()
         try:
-            # The serial server must recover if a client never finishes TLS.
+            # Limit how long a client can stall the TLS accept loop.
             timeout = connection.gettimeout()
             connection.settimeout(TLS_HANDSHAKE_TIMEOUT_SECONDS)
             connection = self.tls_context.wrap_socket(connection, server_side=True)
@@ -568,6 +700,10 @@ def main():
     parser.add_argument("--tls-cert", required=True, help="Path to the robot's PEM certificate")
     parser.add_argument("--tls-key", required=True, help="Path to the robot's PEM private key")
     args = parser.parse_args()
+    try:
+        token_hashes = load_token_hashes(PAIRED_PHONES_PATH.expanduser())
+    except (OSError, RuntimeError, ValueError) as error:
+        parser.error(f"Could not load paired phone token hashes from {PAIRED_PHONES_PATH}: {error}")
 
     tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls_context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -588,8 +724,9 @@ def main():
     if not callable(getattr(board, "pwm_servo_read_position", None)):
         parser.error("Installed Board SDK does not support pwm_servo_read_position")
     board.enable_reception()
-    # HTTP requests and all SDK reads/movements execute serially.
-    with HTTPSCommandServer((args.host, args.port), make_handler(board), tls_context) as server:
+    # HTTP can report conflicts while the controller serializes SDK operations.
+    handler = make_handler(board, token_hashes=token_hashes)
+    with HTTPSCommandServer((args.host, args.port), handler, tls_context) as server:
         print("Listening on https://{}:{} (Ctrl+C to stop)".format(
             *server.server_address), flush=True)
         try:
