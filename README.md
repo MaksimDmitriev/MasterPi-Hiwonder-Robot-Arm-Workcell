@@ -327,14 +327,19 @@ the joints listed:
 | 14–17 | Turn to position 4, lower, open gripper, lift | J6 −90°, J5 52.61°, J1 32°, J5 2.61° |
 | 18 | Return home | Home pose |
 
+When testing from your laptop, run `POST /auto` first. Once it returns, run
+`GET /auto` in the same terminal while the Auto cycle is still running to
+check its progress.
+
 ```sh
 curl --cacert "$ROBOT_CA_CERT" -H "Authorization: Bearer $ROBOT_TOKEN" --max-time 10 -i -X POST "$BASE_URL/auto"
 curl --cacert "$ROBOT_CA_CERT" -H "Authorization: Bearer $ROBOT_TOKEN" --max-time 10 -i "$BASE_URL/auto"
 ```
 
-`POST /auto` needs no body and returns **202 Accepted** with a run ID. It
-returns **503** if the controller is still busy with an earlier request.
-`GET /auto` returns the current or most recent run:
+`POST /auto` needs no body and returns **202 Accepted** with a run ID. A second
+`POST /auto` while the first cycle is still running returns **409 Conflict**.
+The server returns **503** if no Auto cycle is active and the controller is
+still busy with an earlier request. `GET /auto` returns the current or most recent run:
 
 ```json
 {"run_id":"7aab44cd12fe","status":"running","milestone":"placed_at_3"}
