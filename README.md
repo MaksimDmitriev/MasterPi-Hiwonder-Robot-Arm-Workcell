@@ -127,14 +127,17 @@ ROBOT_CA_CERT="$HOME/masterpi-tls/root.crt"
 BASE_URL="https://${ROBOT_IP}:8000"
 ```
 
-Generate a separate test token for curl. Add the printed hash to
-`~/.masterpi-tls/paired-phones.json` on the robot under a unique label and restart
-the server to load it.
+Generate a separate test token for curl.
 
 ```sh
 ROBOT_TOKEN="$(openssl rand -hex 32)"
 printf %s "$ROBOT_TOKEN" | openssl dgst -sha256
 ```
+
+Add the **SHA-256 hash** to `~/.masterpi-tls/paired-phones.json` on the robot.
+Copy only the characters after `SHA2-256(stdin)=`.
+Use a unique label and restart the server to load the new pairing.
+Please note that a new value of `SHA2-256(stdin)=` is generated each time you run the command, so you must update the robot's pairing file with the new hash.
 
 In the same shell, define `robot_curl` for the curl guide and claim control.
 Continue after the claim returns `204`.
@@ -154,13 +157,13 @@ Stop with Ctrl+C. Running `set_home.py` separately still commands the saved home
 Identifiers follow the physical servo channel numbers, rather than renumbering
 joints. There is no configured J2.
 
-| Identifier | Servo channel | Role |
-| --- | --- | --- |
-| J1 | 1 | Gripper |
-| J3 | 3 | Arm joint |
-| J4 | 4 | Arm joint |
-| J5 | 5 | Arm joint |
-| J6 | 6 | Base |
+| Identifier | Servo channel | Role     |
+| --- | --- |----------|
+| J1 | 1 | Gripper  |
+| J3 | 3 | Wrist    |
+| J4 | 4 | Elbow    |
+| J5 | 5 | Shoulder |
+| J6 | 6 | Base     |
 
 `pulse` is in PWM microseconds, bounded to 500–2500. The existing project's
 500–2500 → 0–180° mapping is centered at zero for this API:
@@ -210,11 +213,6 @@ Missing/invalid PWM readings, unavailable IK SDK, or invalid kinematics return 5
 with an error, without partial state or cached targets. A state request never
 moves the robot. Controller PWM readback does not prove physical arrival.
 
-The former flat `/state` response and separate `GET /end-effector/position` have
-been replaced by this combined response. The removed GET route returns 404.
-`POST /end-effector/position` remains available and now returns 204 on success.
-Deploy mobile and robot together.
-
 ## POST /joints/{joint}/step
 
 Increase the base pulse by 50:
@@ -257,23 +255,30 @@ controller lock prevents overlapping SDK access.
 
 ## POST /joints/{joint}/jog
 
-A short tap sends a step. Pressing and holding a plus/minus button starts a jog.
+Use the [Android app](https://github.com/MaksimDmitriev/Mobile-Robot-Arm-Workcell) for the plus/minus controls. A short tap sends a step.
+Pressing and holding a button starts a jog.
 Send `{"action":"start","jog_id":"unique-client-id","direction":"increase"}`
 (or `decrease`) with a fresh ID of 1–64 characters. The server moves toward the
 corresponding joint limit at 250 PWM units per second and returns 204 after dispatch. Use
 `{"action":"keepalive","jog_id":"unique-client-id"}` to renew the one-second lease
 while the control is held. The Android client renews it every 250 ms, and each
-renewal returns 204.
+renewal returns 204. If the app closes or loses Wi-Fi before sending stop,
+the lease expires one second after start or the most recent renewal. The
+watchdog then tries to hold the joint at its current position. Without the
+lease, the joint could continue moving toward the limit.
 
 On release, send `{"action":"stop","jog_id":"unique-client-id"}`. The robot reads
-that joint's current controller pulse and commands a hold at that pulse before
-returning 204. The watchdog performs the same operation if the lease expires.
-Hold uses a 100 ms retarget. A start at the requested limit, a competing start,
-and a keepalive for a stale or expired jog return 409. A stop with a mismatched
-ID returns 409 if a jog is active and 204 if there is no active jog.
-Read `GET /state` after stop to refresh the displayed pose. The robot reserves
-the controller for the jog until hold succeeds. The watchdog depends on the
-controller accepting the read and hold writes.
+the joint's current controller pulse and sends it back as the new target with
+a 100 ms movement duration. This replaces the command to move toward the limit
+and tells the joint to stay where it is. The server returns 204 after sending
+the new target. The watchdog does the same if the lease expires.
+
+Starting a jog returns 409 if the joint is already at the limit in the
+requested direction (2500 PWM for `increase`, 500 PWM for `decrease`). A
+competing start or a keepalive for a stale or expired jog also returns 409.
+A stop with a mismatched ID returns 409 if a jog is active and 204 if there is
+no active jog.
+Read `GET /state` after stop to refresh the displayed pose.
 
 ## POST /joints/angles
 
@@ -299,20 +304,11 @@ movement and does not wait. A failed or timed-out read cannot dispatch movement.
 
 Success returns **204 No Content**, including an unchanged batch. There is no
 JSON acknowledgment to decode. Query `/state` for fresh controller readings;
-PWM rounding can make these differ slightly from requested values. The old
-`POST /joints/{joint}/angle` endpoint has been removed and returns 404.
-
-Deploy this API and the updated mobile client together: both the `/state`
-response shape and the absolute-angle endpoint have changed. The mobile client
-reads `/state` immediately after the angle acknowledgment. Enter sends one field;
-**Send all angles to robot** sends all five valid drafts. A successful readback
-replaces every draft, including unsent edits, even if reported angles are
-unchanged. A failed read preserves drafts. The existing XYZ delay is unchanged.
+PWM rounding can make these differ slightly from requested values.
 
 ## Auto mode
 
-Auto mode runs one pick-and-place cycle, originally specified in
-[issue #4](https://github.com/MaksimDmitriev/MasterPi-Hiwonder-Robot-Arm-Workcell/issues/4).
+Auto mode runs one pick-and-place cycle.
 The arm starts at Home, transfers from position 1 to 3 and from position 2 to 4,
 then returns Home. The cycle has 18 steps. Each step uses the same three-second
 movement wait and five-second controller deadline as an individual angle command,
