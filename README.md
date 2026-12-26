@@ -612,7 +612,15 @@ For POST commands, 400, 404, 409, and 422 are rejections before movement is
 dispatched. Mobile handles them as `RobotCommandRejectedException`, preserves the
 last successful angles, XYZ, and readback revision, and displays the error in a
 snackbar while remaining Connected. Those readings are a previous snapshot, not
-a new measurement. Controller failures (503), unexpected failures (500), and a
+a new measurement. In other words, the app keeps showing the joint angles and XYZ position 
+from the last successful `GET /state`. 
+When a movement command is rejected, 
+the app shows the error and leaves those values as they were.
+For example, if the last read showed J6 at 90°, and you tap +, the robot rejects the step. 
+The screen still shows 90° because that was the last value it read. 
+The rejection itself doesn’t provide a fresh position.
+
+Controller failures (503), unexpected failures (500), and a
 failed readback after a successful command are not treated as harmless rejections;
 the client clears readings when the command outcome may be uncertain.
 
@@ -644,28 +652,3 @@ that `GET /state` works with the installed SDK and firmware, and to observe
 whether the arm moves and holds as expected. The implementation accepts an
 integer or a one-element list/tuple from `pwm_servo_read_position` and rejects
 unavailable or out-of-range readings.
-
-## End-effector readback in /state
-
-The `end_effector_position` section of `GET /state` uses the installed SDK's servo
-ranges, deviation offsets, and link lengths. It computes XYZ from the same PWM
-sample used for the joint angles, without additional hardware reads. The reference
-point is the SDK's gripper tip (closed gripper), in centimetres. Position is
-estimated from controller PWM, not measured by tool position sensors.
-
-The conversion follows the geometry and pulse mapping in Hiwonder's official
-[MasterPi SDK](https://github.com/Hiwonder/MasterPi/tree/main/masterpi_sdk/kinematics_sdk/kinematics).
-
-## Mobile command integration
-
-Successful manual movement requests return an empty 204 response. Deploy the mobile
-and robot updates together so the client no longer tries to decode a JSON XYZ
-acknowledgment. The mobile plus/minus buttons issue one step per tap through the
-shared client; the robot computes each target from fresh controller PWM.
-
-The mobile client reads `/state` immediately after a successful angle or step
-acknowledgment. XYZ commands retain the additional six-second readback delay.
-A 409 limit error is shown as "Joint angle limit reached" in a snackbar, keeps
-the connection status Connected, and does not retry or request readback. Rejected
-commands preserve the last successful readings and UI drafts without advancing
-the readback revision. Failed readbacks preserve drafts but clear stored readings.
