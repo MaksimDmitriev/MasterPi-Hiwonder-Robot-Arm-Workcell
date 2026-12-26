@@ -1,6 +1,13 @@
-# Robot HTTPS API
+# MasterPi Robot Arm Backend
 
-Copy `command_server.py` and `set_home.py` into the same directory on the robot.
+This backend runs on the MasterPi robot and lets [the mobile app](https://github.com/MaksimDmitriev/Mobile-Robot-Arm-Workcell) read the arm’s position and send movement commands over HTTPS. The [web dashboard](https://github.com/MaksimDmitriev/Web-dashboard-Robot-Arm-Workcell) displays events and crash reports from the app. This README covers deployment, the API routes, and how to test them with curl.
+
+- Laptop on home Wi-Fi: `192.168.1.100`
+- Robot on home Wi-Fi: `192.168.1.107`
+- Robot on its own Wi-Fi hotspot: `192.168.149.1`
+
+Copy `command_server.py`, `robot_kinematics.py`, `fake_command_server.py` and `set_home.py` into the same
+directory on the robot.
 The server uses the installed SDK at
 `/home/pi/MasterPi/masterpi_sdk/common_sdk` and needs no additional Python packages.
 The SDK must support `pwm_servo_read_position`; startup enables reception for readback.
@@ -21,7 +28,7 @@ rsync -av --delete \
   --exclude "docs" \
   --exclude ".DS_Store" \
   . \
-  pi@192.168.149.1:~/masterPi-Hiwonder-Robot-Arm-Workcell
+  pi@192.168.1.107:~/masterPi-Hiwonder-Robot-Arm-Workcell
 ```
 
 `--delete` removes destination files that no longer exist locally, except files
@@ -30,13 +37,12 @@ matched by the exclusions.
 Connect to the robot over SSH:
 
 ```sh
-ssh pi@192.168.149.1
+ssh pi@192.168.1.107
 ```
 
-`192.168.149.1` applies only when your computer is connected to the robot's own
-Wi-Fi hotspot. When the robot is connected to a home router, the router assigns a
-different address. To find it, log in to the robot console and read the MAC
-address of the Wi-Fi module:
+If your laptop is connected to the robot's own Wi-Fi hotspot, use
+`192.168.149.1` for the SSH and rsync commands above. If the robot's home Wi-Fi
+address changes, read the Wi-Fi adapter's MAC address from the robot console:
 
 ```sh
 cat /sys/class/net/wlan1/address
@@ -44,9 +50,9 @@ cat /sys/class/net/wlan1/address
 
 `wlan1` is the USB Wi-Fi adapter the robot uses.
 
-Then look up that MAC address in the router's list of connected devices to get
-the robot's IP. Use that IP in place of `192.168.149.1` (or `ROBOT_IP`) in the
-commands below.
+Look up that MAC address in the router's connected devices list. Use the
+assigned IP for SSH and rsync. For HTTPS, use an IP included in the server
+certificate.
 
 Password:
 
@@ -57,23 +63,35 @@ raspberrypi
 ## Start the HTTPS server
 
 Use a PEM server certificate whose subject alternative name includes the IP
-clients will use. Copy the certificate and its matching private key to
-`~/.masterpi-tls/` on the robot. Keep the private key readable only by the server
+clients will use. The certificate for this setup was generated with the
+[Self-signed TLS certificate repository](https://github.com/MaksimDmitriev/Self-signed-TLS-SSL-Certificate).
+Copy the server certificate (`robot.crt`) and its matching private key
+(`robot.key`) to `~/.masterpi-tls/` on the robot. Keep the private key readable only by the server
 user (`chmod 600 ~/.masterpi-tls/robot.key`). With a local CA, keep its signing key
 on the issuing computer and give clients only the public CA certificate
 (`root.crt`).
 
 In the Android app, open **Settings → Robot pairing** and copy the displayed
 SHA-256 hash. The server reads `~/.masterpi-tls/paired-phones.json` from the
-home directory of the user running it. Create the file on the robot and replace
-the example values with the hashes shown in the app. Use a unique label and a
-distinct lowercase hash for each phone.
+home directory of the user running it. Save the example below as
+`paired-phones.json` on your laptop and replace the example values with
+the hashes shown in the app. Use a unique label and a distinct lowercase hash
+for each phone.
 
 ```json
 {
   "Primary phone": "1111111111111111111111111111111111111111111111111111111111111111",
   "Backup phone": "2222222222222222222222222222222222222222222222222222222222222222"
 }
+```
+
+From the directory containing `paired-phones.json` on your laptop, copy it to
+the robot. If the robot already has pairings, include the ones you want to keep
+because this command replaces the file.
+
+```sh
+scp -i "$HOME/.ssh/sortibot_ed25519" ./paired-phones.json \
+  pi@192.168.1.107:~/.masterpi-tls/paired-phones.json
 ```
 
 Restart the robot server after adding or removing a pairing. Replacing a
@@ -83,7 +101,7 @@ Run on the robot, replacing the example IP with the one in the certificate.
 
 ```sh
 cd ~/masterPi-Hiwonder-Robot-Arm-Workcell
-ROBOT_IP=192.168.1.50
+ROBOT_IP=192.168.1.107
 python3 command_server.py --host "$ROBOT_IP" \
   --tls-cert "$HOME/.masterpi-tls/robot.crt" \
   --tls-key "$HOME/.masterpi-tls/robot.key"
@@ -104,65 +122,32 @@ On your client computer, set the robot address and the path to your local CA's
 public certificate. Use the same variables for the curl examples below.
 
 ```sh
-ROBOT_IP=192.168.1.50
+ROBOT_IP=192.168.1.107
 ROBOT_CA_CERT="$HOME/masterpi-tls/root.crt"
 BASE_URL="https://${ROBOT_IP}:8000"
 ```
 
-For the curl examples, use a separately registered test token as described in
-[the physical robot section of the curl guide](docs/API-CURL.md#12-use-the-physical-robot).
-Claim control once before sending commands.
+Generate a separate test token for curl. Add the printed hash to
+`~/.masterpi-tls/paired-phones.json` on the robot under a unique label and restart
+the server to load it.
+
+```sh
+ROBOT_TOKEN="$(openssl rand -hex 32)"
+printf %s "$ROBOT_TOKEN" | openssl dgst -sha256
+```
+
+In the same shell, define `robot_curl` for the curl guide and claim control.
+Continue after the claim returns `204`.
+
+```sh
+robot_curl() {
+  curl --cacert "$ROBOT_CA_CERT" -H "Authorization: Bearer $ROBOT_TOKEN" -sS -i "$@"
+}
+
+robot_curl --max-time 10 -X POST "$BASE_URL/control/claim"
+```
 
 Stop with Ctrl+C. Running `set_home.py` separately still commands the saved home pose.
-
-## Debugging failed readback
-
-Run the server on the robot and capture its HTTP and PWM logs:
-
-```sh
-cd ~/masterPi-Hiwonder-Robot-Arm-Workcell
-python3 -u command_server.py --host "$ROBOT_IP" --log-level DEBUG \
-  --tls-cert "$HOME/.masterpi-tls/robot.crt" \
-  --tls-key "$HOME/.masterpi-tls/robot.key" 2>&1 | tee readback-debug.log
-```
-
-Stop the existing server before starting this command, so port 8000 belongs to
-the process whose logs you are watching. Deploy the updated `command_server.py`
-alongside `robot_kinematics.py` first. The default INFO level shows warnings and
-errors. Use DEBUG to include HTTP requests, responses, and PWM reads.
-
-From your client computer, test readback without sending a movement command.
-
-```sh
-curl --noproxy '*' --cacert "$ROBOT_CA_CERT" -H "Authorization: Bearer $ROBOT_TOKEN" --max-time 10 "$BASE_URL/state"
-```
-
-The mobile command sequence is `POST` → empty `204` acknowledgment → `GET /state`
-(XYZ commands wait another six seconds before the GET). An OkHttp
-`unexpected end of stream` with an EOF while reading the status line means the
-connection ended before an HTTP response status arrived. It does not identify
-the server-side cause or mean the preceding command failed to move the arm.
-Use GET alone while investigating readback.
-
-The HTTP/1.0 server closes the socket after each response and explicitly sends
-`Connection: close` on acknowledgments, state responses, and errors. Without
-this header, OkHttp can pool the command's socket and attempt the next GET on
-that closing connection. This can produce `unexpected end of stream` without
-a `/state` request in the server log. Keep automatic
-movement retries disabled; deploy the server header fix instead.
-
-The request log includes the ID, method, path, and body when the handler reads one.
-The response log includes the same ID, HTTP status, and JSON body when present.
-That ID also appears in the client's `X-Request-ID` response header. PWM reads log
-the joint and servo ID before reading, then the pulse and elapsed time on success.
-The PWM worker thread is named `robot-<request_id>`.
-
-A 503 response body describes the controller error. A serialization failure returns
-a JSON 500 before success headers are sent. If curl cannot connect, verify the
-robot IP, port, and network path. If certificate verification fails, check the
-IP in the certificate and the CA file. For process exits, check the supervisor
-logs. If the robot uses systemd, follow the unit's journal
-with `journalctl -u <unit-name> -f`.
 
 ## Joint identifiers and angles
 
@@ -209,7 +194,8 @@ Example response (illustrative values):
     "J5": 0.0,
     "J6": 0.0
   },
-  "end_effector_position": {"x": 0.0, "y": 6.0, "z": 18.0}
+  "end_effector_position": {"x": 0.0, "y": 6.0, "z": 18.0},
+  "has_control": true
 }
 ```
 
@@ -271,16 +257,20 @@ controller lock prevents overlapping SDK access.
 
 ## POST /joints/{joint}/jog
 
-Start a jog with `{"action":"start","jog_id":"unique-client-id","direction":"increase"}`
-(or `decrease`). The server writes the target at the corresponding joint limit at
-250 PWM units per second and returns 204 after dispatch. Use
+A short tap sends a step. Pressing and holding a plus/minus button starts a jog.
+Send `{"action":"start","jog_id":"unique-client-id","direction":"increase"}`
+(or `decrease`) with a fresh ID of 1–64 characters. The server moves toward the
+corresponding joint limit at 250 PWM units per second and returns 204 after dispatch. Use
 `{"action":"keepalive","jog_id":"unique-client-id"}` to renew the one-second lease
-while the control is held. The Android client renews it every 250 ms.
+while the control is held. The Android client renews it every 250 ms, and each
+renewal returns 204.
 
 On release, send `{"action":"stop","jog_id":"unique-client-id"}`. The robot reads
 that joint's current controller pulse and commands a hold at that pulse before
 returning 204. The watchdog performs the same operation if the lease expires.
-Hold uses a short 100 ms retarget. A stale ID cannot stop or renew another jog.
+Hold uses a 100 ms retarget. A start at the requested limit, a competing start,
+and a keepalive for a stale or expired jog return 409. A stop with a mismatched
+ID returns 409 if a jog is active and 204 if there is no active jog.
 Read `GET /state` after stop to refresh the displayed pose. The robot reserves
 the controller for the jog until hold succeeds. The watchdog depends on the
 controller accepting the read and hold writes.
@@ -379,9 +369,12 @@ with its unchanged status.
 Errors return JSON with an `error` string:
 
 - **400:** malformed JSON, invalid fields/direction/angle batch, or body outside 1–4096 bytes.
+- **401:** missing or invalid bearer token.
+- **403:** the pairing does not hold control.
 - **404:** unknown endpoint or joint, including J2.
 - **408:** request body reception timed out.
-- **409:** an outward step hit a PWM limit, Auto is already active, or an Auto stop request refers to an older run.
+- **409:** an outward step or jog hit a PWM limit, a jog conflicts with another request,
+  Auto is already active, an Auto stop refers to an older run, or a control takeover is blocked.
 - **422:** an end-effector coordinate is unreachable.
 - **503:** controller read unavailable/invalid, request timed out, or controller busy.
 - **500:** unexpected SDK/movement failure.
@@ -403,21 +396,31 @@ additional movement. Restart the server if the SDK remains blocked indefinitely.
 
 ## Test requests with curl on macOS
 
-See [the curl testing guide](docs/API-CURL.md) for the robot routes and request
+See [the curl testing guide](#masterpi-api-testing-from-your-mac) for the robot routes and request
 examples. Run `python3 fake_command_server.py --status 404` to test an HTTP status on
 your Mac without connecting to the robot.
 
 ## Validation
 
-Run hardware-free HTTP and controller tests:
+Run the automated tests after changing backend behavior. They exercise the real
+request handlers with simulated controller reads and writes, so they can check
+which requests trigger errors, whether an invalid request dispatches movement,
+and whether the jog watchdog sends a hold when the lease expires. The suite
+also checks HTTPS and control claims locally. It needs no robot.
+
+Some failures are hard to trigger on the robot. The tests can simulate a
+controller timeout and check that the real server returns `503`, or simulate an
+unexpected SDK write error and check that it returns `500`.
 
 ```sh
 python3 -m unittest discover -s tests -v
 ```
 
-Live readback still needs verification on the robot with its installed SDK and
-firmware. The implementation accepts an integer or a one-element list/tuple from
-`pwm_servo_read_position`, and rejects unavailable or out-of-range readings.
+Use the physical robot to verify the deployed certificate and pairing, to confirm
+that `GET /state` works with the installed SDK and firmware, and to observe
+whether the arm moves and holds as expected. The implementation accepts an
+integer or a one-element list/tuple from `pwm_servo_read_position` and rejects
+unavailable or out-of-range readings.
 
 ## Set end-effector position
 
@@ -472,7 +475,7 @@ The conversion follows the geometry and pulse mapping in Hiwonder's official
 
 ## Mobile command integration
 
-All successful movement endpoints return an empty 204 response. Deploy the mobile
+Successful manual movement requests return an empty 204 response. Deploy the mobile
 and robot updates together so the client no longer tries to decode a JSON XYZ
 acknowledgment. The mobile plus/minus buttons issue one step per tap through the
 shared client; the robot computes each target from fresh controller PWM.
@@ -483,3 +486,252 @@ A 409 limit error is shown as "Joint angle limit reached" in a snackbar, keeps
 the connection status Connected, and does not retry or request readback. Rejected
 commands preserve the last successful readings and UI drafts without advancing
 the readback revision. Failed readbacks preserve drafts but clear stored readings.
+
+## MasterPi API testing from your Mac
+
+- To reproduce a specific HTTP status with curl, [run the fake command server on your Mac](#6-run-the-fake-command-server-on-your-mac). Set `--status` to the code you want. The robot can stay disconnected.
+- After changing backend behavior, use the [automated validation suite](#validation) to check how the real handlers respond with a simulated controller.
+
+### 1. Routes and status codes
+
+| Request | Success | Failures implemented for that route |
+| --- | --- | --- |
+| `GET /control` | `200`, `{"has_control":true}` for the current owner | `403` when the paired phone lacks control |
+| `POST /control/claim` | `204`, control granted to this pairing | `409` when the robot is busy |
+| `GET /state` | `200`, angles, XYZ, and `has_control` | `409` during an active jog, `503` for controller or kinematics failures and timeouts, `500` for unexpected failures |
+| `POST /joints/{joint}/step` | `204`, empty | `400`, `404` (unknown joint), `408`, `409`, `500`, `503` |
+| `POST /joints/{joint}/jog` | `204`, empty for start, keepalive, and stop | `400`, `404` (unknown joint), `408`, `409`, `500`, `503` |
+| `POST /joints/angles` | `204`, empty | `400`, `408`, `409`, `500`, `503` |
+| `POST /end-effector/position` | `204`, empty | `400`, `408`, `409`, `422`, `500`, `503` |
+| `POST /auto` | `202`, starts one cycle and returns its run ID | `409`, `503` |
+| `GET /auto` | `200`, latest run status and milestone | A failed run includes an `error` field |
+| `POST /auto/stop` | `200`, returns the current run status and requests a stop if running | `400`, `408`, `409` |
+| Unknown GET/POST path | — | `404`, or `401` or `403` if authentication or control checks fail first |
+| Unimplemented method such as PUT | — | `501` from Python's base handler, with an HTML error body |
+
+Normal API errors have the shape `{"error":"description"}`. The HTTPS server requires a registered bearer token and returns `401` for missing or invalid credentials. A paired phone needs control to read status or send commands. Those requests return `403` if the phone lacks control. Oversized request bodies return `400`, not `413`; invalid values use `400`, not `422`. Here `422` specifically means that an XYZ target has no inverse-kinematics solution. Unsupported HTTP methods return `501`, not `405`. No route creates a resource with `201`.
+
+### 2. Successful requests
+
+The HTTPS examples use the [README’s curl setup](#start-the-https-server). POST movement examples move the physical arm.
+
+#### Read state → 200
+
+```sh
+robot_curl --max-time 10 "$BASE_URL/state"
+```
+
+The robot reads controller PWM and calculates XYZ from the same sample. This request never moves the arm.
+
+#### Increment and decrement a joint → 204
+
+```sh
+robot_curl --max-time 10 "$BASE_URL/joints/J6/step" \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"direction":"increase"}'
+
+robot_curl --max-time 10 "$BASE_URL/joints/J6/step" \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"direction":"decrease"}'
+```
+
+Each step changes PWM by 50 (4.5°), clamped to 500–2500. Allowed joints are J1, J3, J4, J5, J6; J2 does not exist. Use `/state` after each request to read the updated joint angles.
+
+#### Start, renew, and stop a joint jog → 204
+
+Run the sequence as a block. Keepalive must arrive within the one-second lease
+and uses the same ID as start and stop.
+
+```sh
+JOG_ID="$(uuidgen)"
+robot_curl --fail --max-time 2 "$BASE_URL/joints/J6/jog" \
+  -H 'Content-Type: application/json' \
+  --data-binary "{\"action\":\"start\",\"jog_id\":\"$JOG_ID\",\"direction\":\"increase\"}" &&
+robot_curl --max-time 2 "$BASE_URL/joints/J6/jog" \
+  -H 'Content-Type: application/json' \
+  --data-binary "{\"action\":\"keepalive\",\"jog_id\":\"$JOG_ID\"}"
+robot_curl --max-time 2 "$BASE_URL/joints/J6/jog" \
+  -H 'Content-Type: application/json' \
+  --data-binary "{\"action\":\"stop\",\"jog_id\":\"$JOG_ID\"}"
+robot_curl --max-time 10 "$BASE_URL/state"
+```
+
+If stop fails to arrive, the watchdog attempts to hold the joint when the
+lease expires. See [the jog API](#post-jointsjointjog) for details.
+
+#### Set one, several, or all absolute angles → 204
+
+```sh
+robot_curl --max-time 10 "$BASE_URL/joints/angles" \
+  -H 'Content-Type: application/json' --data-binary '{"J6":12.5}'
+
+robot_curl --max-time 10 "$BASE_URL/joints/angles" \
+  -H 'Content-Type: application/json' --data-binary '{"J1":12.5,"J3":-12.5}'
+
+robot_curl --max-time 10 "$BASE_URL/joints/angles" \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"J1":0,"J3":0,"J4":0,"J5":0,"J6":0}'
+```
+
+Angles are finite JSON numbers from −90 to +90 inclusive. An unchanged batch also returns `204`, without moving or waiting. PWM rounding can make readback differ slightly from a requested angle.
+
+#### Set XYZ in centimetres → 204
+
+```sh
+robot_curl --max-time 10 "$BASE_URL/end-effector/position" \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"x":-5.5,"y":0,"z":18.25}'
+```
+
+All three coordinates are required. Reachability depends on the robot's installed IK SDK.
+
+#### Run one Auto cycle
+
+This starts the pick-and-place cycle on the robot.
+
+```sh
+robot_curl --max-time 10 -X POST "$BASE_URL/auto"
+robot_curl --max-time 10 "$BASE_URL/auto"
+```
+
+Start returns `202` with the run ID. Poll `GET /auto` to see the last completed
+milestone and final status. While the cycle is `running` or `stopping`, another
+start returns `409` with `Auto mode is already running`, and manual movement
+requests return `409` with `Auto mode is running`.
+
+To request a stop, send that run ID in a JSON body to `POST /auto/stop`. An active
+run reports `stopping` while the current step finishes, then `stopped` if there
+are steps left to skip. If the final step finishes, the run reports `completed`.
+Stopping the latest finished run returns its existing status. A different run ID
+returns `409` with `Auto run is no longer current`. See the
+[Auto API documentation](#auto-mode).
+
+### 3. Validation failures → 400
+
+These reject the request before controller access.
+
+#### Invalid step direction or extra step fields
+
+```sh
+robot_curl --max-time 10 "$BASE_URL/joints/J6/step" \
+  -H 'Content-Type: application/json' --data-binary '{"direction":"up"}'
+
+robot_curl --max-time 10 "$BASE_URL/joints/J6/step" \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"direction":"increase","step":100}'
+```
+
+Expect `{"error":"Expected {\"direction\":\"increase\"} or {\"direction\":\"decrease\"}"}`. Missing direction, uppercase `"Increase"`, `{}`, `null`, and `[]` also fail.
+
+#### Empty angle batch, unknown joint, out-of-range angle, or wrong value type
+
+Run these individually:
+
+```sh
+robot_curl --max-time 10 "$BASE_URL/joints/angles" \
+  -H 'Content-Type: application/json' --data-binary '{}'
+
+robot_curl --max-time 10 "$BASE_URL/joints/angles" \
+  -H 'Content-Type: application/json' --data-binary '{"J2":0}'
+
+robot_curl --max-time 10 "$BASE_URL/joints/angles" \
+  -H 'Content-Type: application/json' --data-binary '{"J6":90.01}'
+
+robot_curl --max-time 10 "$BASE_URL/joints/angles" \
+  -H 'Content-Type: application/json' --data-binary '{"J6":"12.5"}'
+```
+
+Empty/unknown-key batches return `Expected a nonempty map of J1, J3, J4, J5, J6 to angles`. Invalid values return `J6 angle must be a finite number from -90 to 90`. Values below −90, booleans, nulls, arrays, and non-finite numbers also fail. A valid joint alongside an invalid joint rejects the whole batch without movement.
+
+#### Missing XYZ field, extra field, or invalid coordinate type
+
+```sh
+robot_curl --max-time 10 "$BASE_URL/end-effector/position" \
+  -H 'Content-Type: application/json' --data-binary '{"x":0,"y":0}'
+
+robot_curl --max-time 10 "$BASE_URL/end-effector/position" \
+  -H 'Content-Type: application/json' --data-binary '{"x":0,"y":0,"z":18,"pitch":0}'
+
+robot_curl --max-time 10 "$BASE_URL/end-effector/position" \
+  -H 'Content-Type: application/json' --data-binary '{"x":"0","y":0,"z":18}'
+```
+
+The first two return `Expected {"x": number, "y": number, "z": number}`. The third returns `x must be a finite number`. Booleans, nulls, and non-finite coordinates also fail.
+
+#### Malformed JSON, empty body, or body larger than 4096 bytes
+
+```sh
+robot_curl --max-time 10 "$BASE_URL/joints/angles" \
+  -H 'Content-Type: application/json' --data-binary '{"J6":'
+
+robot_curl --max-time 10 -X POST "$BASE_URL/joints/angles"
+
+python3 -c 'import sys; sys.stdout.write("x" * 4097)' |
+  robot_curl --max-time 10 "$BASE_URL/joints/angles" \
+    -H 'Content-Type: application/json' --data-binary @-
+```
+
+The oversized request returns `{"error":"Request body must be between 1 and 4096 bytes"}`. Exactly 4096 bytes passes the size check but must still be valid JSON with valid fields. Routes that take a JSON body require a positive Content-Length and reject any Transfer-Encoding header. `POST /auto` needs no body. Content-Type itself is not validated: changing it alone does not reproduce a failure in this API.
+
+### 4. Unknown routes and joints → 404; unsupported methods → 501
+
+```sh
+robot_curl --max-time 10 "$BASE_URL/does-not-exist"
+
+robot_curl --max-time 10 "$BASE_URL/joints/J2/step" \
+  -H 'Content-Type: application/json' --data-binary '{"direction":"increase"}'
+
+robot_curl --max-time 10 "$BASE_URL/joints/J6/angle" \
+  -H 'Content-Type: application/json' --data-binary '{"angle_degrees":0}'
+
+robot_curl --max-time 10 "$BASE_URL/end-effector/position"
+
+robot_curl --max-time 10 -X PUT "$BASE_URL/state"
+```
+
+The first four return `404`; the old single-joint angle endpoint and separate XYZ GET endpoint have been removed. The last request returns `501` with an HTML error body. DELETE, PATCH, HEAD, and OPTIONS are also unimplemented and return `501`. Paths are exact: `/state/` and `/state?test=1` return `404`.
+
+After a real `500`, controller timeout, or client timeout, read state before
+retrying. An SDK write already sent may still move the arm.
+
+### 5. Request body reception timeout → 408
+
+Use the authenticated HTTPS connection. The handler times out after five seconds waiting for body bytes. Send a declared two-byte body with a seven-second gap:
+
+```sh
+{ printf '{'; sleep 7; printf '}'; } |
+  robot_curl --max-time 15 -X POST --upload-file - \
+    -H 'Content-Type: application/json' \
+    -H 'Content-Length: 2' \
+    -H 'Transfer-Encoding:' \
+    -H 'Expect:' \
+    "$BASE_URL/joints/angles"
+```
+
+Expect `408` with `{"error":"Could not read request body in time"}`. The upload form streams stdin; `--data-binary @-` would buffer the input first and would not reproduce this delay. Transfer-Encoding is suppressed because the API rejects it with `400`. Keep curl's overall timeout above the server's five-second body timeout. This is different from the controller deadline (`503`).
+
+### 6. Run the fake command server on your Mac
+
+Run the fake status server locally with the status you want to test.
+
+```sh
+python3 fake_command_server.py --host 127.0.0.1 --status 404
+```
+
+In another terminal, send any request to see the configured status and empty body.
+
+```sh
+curl -sS -i --max-time 5 http://127.0.0.1:8001/state
+```
+
+Stop the fake server with Ctrl+C, then repeat the request to test a connection failure.
+
+```sh
+curl -sS -i --connect-timeout 3 --max-time 5 \
+  -w '\nHTTP status: %{http_code}\n' http://127.0.0.1:8001/state
+echo "curl exit code: $?"
+```
+
+With nothing listening on port 8001, expect curl exit code `7` and HTTP status `000`. `000` means curl received no HTTP response; it is not a server status code. Network/client timeouts can instead produce exit code `28`. A stopped server cannot return `503`.
+
+Without `--fail`, an HTTP error such as `400` normally still gives curl exit code `0`: HTTP communication succeeded. Inspect the HTTP status separately.
